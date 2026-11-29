@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 relay-core = { path = "../relay-core" }
+relay-protocol = { path = "../relay-protocol" }
 relay-risk = { path = "../relay-risk" }
 relay-engine = { path = "../relay-engine" }
 axum.workspace = true

@@ -8,4 +8,4 @@ pub use ledger::{
     ApiKeyRecord, ChannelMeta, ChannelRecord, DashboardStats, HoldReceipt, LiveChannel,
     RelayLedger, UsageEntry, UserWallet, VerifiedKey,
 };
-pub use upstream::{UpstreamReply, UpstreamRouter};
+pub use upstream::{AssistantOutput, UpstreamReply, UpstreamRouter};

@@ -45,16 +45,19 @@ pub enum ContentPart {
 }
 
 /// Strongly-typed chat message content supporting plain text or multimodal vision parts.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ChatContent {
     Text(String),
     Parts(Vec<ContentPart>),
+    #[default]
+    Null,
 }
 
 impl ChatContent {
     pub fn validate(&self) -> Result<(), RelayError> {
         match self {
+            Self::Null => Ok(()),
             Self::Text(s) => {
                 if s.len() > 200_000 {
                     return Err(RelayError::InvalidInput("message text exceeds limit".into()));
@@ -99,6 +102,7 @@ impl ChatContent {
 
     pub fn char_len(&self) -> usize {
         match self {
+            Self::Null => 0,
             Self::Text(s) => s.len(),
             Self::Parts(parts) => parts
                 .iter()
@@ -127,24 +131,148 @@ impl From<&str> for ChatContent {
     }
 }
 
-/// Strictly typed chat message (<= 4 fields, deny_unknown_fields).
+/// OpenAI Chat Completions tool type.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatToolKind {
+    Function,
+}
+
+/// OpenAI Chat Completions function definition.
+/// rule-of-4 exception: external JSON Schema is a variable-shaped protocol contract.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatToolFunction {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub parameters: serde_json::Value,
+}
+
+/// OpenAI Chat Completions tool definition.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatTool {
+    #[serde(rename = "type")]
+    pub kind: ChatToolKind,
+    pub function: ChatToolFunction,
+}
+
+/// OpenAI Chat Completions tool-call function payload.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatToolCallFunction {
+    pub name: String,
+    pub arguments: String,
+}
+
+/// OpenAI Chat Completions tool call.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatToolCall {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: ChatToolKind,
+    pub function: ChatToolCallFunction,
+}
+
+/// OpenAI Chat Completions tool-choice mode.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatToolChoiceMode {
+    Auto,
+    None,
+    Required,
+}
+
+/// OpenAI Chat Completions named tool choice.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatToolChoiceName {
+    pub name: String,
+}
+
+/// OpenAI Chat Completions named tool choice envelope.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatToolChoiceFunction {
+    #[serde(rename = "type")]
+    pub kind: ChatToolKind,
+    pub function: ChatToolChoiceName,
+}
+
+/// OpenAI Chat Completions tool choice.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ChatToolChoice {
+    Mode(ChatToolChoiceMode),
+    Function(ChatToolChoiceFunction),
+}
+
+/// Cross-provider reasoning effort hint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+/// Strictly typed chat message.
+/// rule-of-4 exception: the OpenAI wire DTO mirrors role/content/name/tool_call_id/tool_calls.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChatMessage {
     pub role: String,
+    #[serde(default)]
     pub content: ChatContent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ChatToolCall>,
 }
 
-/// Strictly typed OpenAI `/v1/chat/completions` request (4 fields, deny_unknown_fields).
+/// Supported OpenAI streaming options. Usage is always requested internally for billing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatStreamOptions {
+    pub include_usage: bool,
+}
+
+/// Strictly typed OpenAI Chat Completions request.
+/// rule-of-4 exception: this external wire DTO mirrors the versioned OpenAI request contract.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChatReq {
     pub model: String,
     pub messages: Vec<ChatMessage>,
     #[serde(default)]
     pub stream: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ChatTool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<ChatToolChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stop: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_tool_calls: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_options: Option<ChatStreamOptions>,
 }
 
 impl ChatReq {
@@ -155,43 +283,111 @@ impl ChatReq {
         if self.messages.is_empty() || self.messages.len() > 256 {
             return Err(RelayError::InvalidInput("messages must be 1..256 items".into()));
         }
-        for m in &self.messages {
-            let valid_role = matches!(m.role.as_str(), "system" | "user" | "assistant" | "tool");
+        for message in &self.messages {
+            let valid_role = matches!(message.role.as_str(), "system" | "user" | "assistant" | "tool");
             if !valid_role {
-                return Err(RelayError::InvalidInput(format!("unsupported role: {}", m.role)));
+                return Err(RelayError::InvalidInput(format!("unsupported role: {}", message.role)));
             }
-            m.content.validate()?;
+            if message.role == "tool" && message.tool_call_id.as_deref().is_none_or(str::is_empty) {
+                return Err(RelayError::InvalidInput("tool message requires tool_call_id".into()));
+            }
+            if message.role != "tool" && message.tool_call_id.is_some() {
+                return Err(RelayError::InvalidInput("tool_call_id is only valid for tool messages".into()));
+            }
+            if message.role != "assistant" && !message.tool_calls.is_empty() {
+                return Err(RelayError::InvalidInput("tool_calls are only valid for assistant messages".into()));
+            }
+            if matches!(message.content, ChatContent::Null)
+                && (message.role != "assistant" || message.tool_calls.is_empty())
+            {
+                return Err(RelayError::InvalidInput("null content requires assistant tool_calls".into()));
+            }
+            message.content.validate()?;
+            for call in &message.tool_calls {
+                call.validate()?;
+            }
+        }
+        if self.tools.len() > 128 {
+            return Err(RelayError::InvalidInput("tools must contain at most 128 items".into()));
+        }
+        for tool in &self.tools {
+            validate_tool_name(&tool.function.name)?;
+            if !tool.function.parameters.is_object() {
+                return Err(RelayError::InvalidInput("tool parameters must be a JSON Schema object".into()));
+            }
+            if tool.function.description.as_ref().is_some_and(|d| d.len() > 8_000) {
+                return Err(RelayError::InvalidInput("tool description exceeds 8000 chars".into()));
+            }
+        }
+        if let Some(ChatToolChoice::Function(choice)) = &self.tool_choice {
+            validate_tool_name(&choice.function.name)?;
+            if !self.tools.iter().any(|tool| tool.function.name == choice.function.name) {
+                return Err(RelayError::InvalidInput("tool_choice references an undeclared tool".into()));
+            }
+        }
+        if self.temperature.is_some_and(|v| !v.is_finite() || !(0.0..=2.0).contains(&v)) {
+            return Err(RelayError::InvalidInput("temperature must be between 0 and 2".into()));
+        }
+        if self.top_p.is_some_and(|v| !v.is_finite() || !(0.0..=1.0).contains(&v)) {
+            return Err(RelayError::InvalidInput("top_p must be between 0 and 1".into()));
+        }
+        if self.top_k.is_some_and(|v| v == 0 || v > 1000) {
+            return Err(RelayError::InvalidInput("top_k must be between 1 and 1000".into()));
+        }
+        if self.stop.len() > 4 || self.stop.iter().any(|v| v.is_empty() || v.len() > 256) {
+            return Err(RelayError::InvalidInput("stop must contain at most 4 strings of 1..256 chars".into()));
+        }
+        if self.stream_options.is_some() && !self.stream {
+            return Err(RelayError::InvalidInput("stream_options requires stream=true".into()));
+        }
+        if self.max_tokens.is_some_and(|v| v == 0 || v > 1_000_000) {
+            return Err(RelayError::InvalidInput("max_tokens must be between 1 and 1000000".into()));
         }
         Ok(())
     }
 
     pub fn estimate_prompt_tokens(&self) -> u64 {
-        let chars: usize = self.messages.iter().map(|m| m.content.char_len()).sum();
-        ((chars / 3).max(8)) as u64
+        let message_chars: usize = self.messages.iter().map(|m| {
+            m.content.char_len() + m.tool_calls.iter().map(|call| {
+                call.id.len() + call.function.name.len() + call.function.arguments.len()
+            }).sum::<usize>() + m.tool_call_id.as_deref().unwrap_or("").len()
+        }).sum();
+        let tool_chars: usize = self.tools.iter().map(|tool| {
+            serde_json::to_string(&tool.function.parameters).map_or(0, |schema| schema.len())
+                + tool.function.name.len()
+                + tool.function.description.as_deref().unwrap_or("").len()
+        }).sum();
+        (((message_chars + tool_chars) / 3).max(8)) as u64
     }
 }
 
-/// Strictly typed Anthropic `/v1/messages` request for Claude Code (4 fields, deny_unknown_fields).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AnthropicMsgReq {
-    pub model: String,
-    pub messages: Vec<ChatMessage>,
-    pub max_tokens: u32,
-    #[serde(default)]
-    pub stream: bool,
+impl ChatToolCall {
+    /// Validate both client history and upstream output before billing or forwarding.
+    pub fn validate(&self) -> Result<(), RelayError> {
+        validate_tool_name(&self.function.name)?;
+        if self.id.trim().is_empty() || self.id.len() > 128 {
+            return Err(RelayError::InvalidInput("tool call id must be 1..128 chars".into()));
+        }
+        if self.function.arguments.len() > 128_000 {
+            return Err(RelayError::InvalidInput("tool call arguments exceed 128KB".into()));
+        }
+        let args: serde_json::Value = serde_json::from_str(&self.function.arguments)
+            .map_err(|_| RelayError::InvalidInput("tool call arguments must be valid JSON".into()))?;
+        if !args.is_object() {
+            return Err(RelayError::InvalidInput("tool call arguments must be a JSON object".into()));
+        }
+        Ok(())
+    }
 }
 
-impl AnthropicMsgReq {
-    pub fn to_chat_req(&self) -> Result<ChatReq, RelayError> {
-        let req = ChatReq {
-            model: self.model.clone(),
-            messages: self.messages.clone(),
-            stream: self.stream,
-            max_tokens: Some(self.max_tokens.clamp(1, 32768)),
-        };
-        req.validate()?;
-        Ok(req)
+fn validate_tool_name(name: &str) -> Result<(), RelayError> {
+    let valid = !name.is_empty()
+        && name.len() <= 64
+        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+    if valid {
+        Ok(())
+    } else {
+        Err(RelayError::InvalidInput("tool name must match [A-Za-z0-9_-]{1,64}".into()))
     }
 }
 
@@ -654,11 +850,34 @@ mod tests {
 
         let bad_role = ChatReq {
             model: "gemini-2.5-flash".into(),
-            messages: vec![ChatMessage { role: "admin".into(), content: "hi".into() }],
-            stream: false,
-            max_tokens: None,
+            messages: vec![ChatMessage {
+                role: "admin".into(),
+                content: "hi".into(),
+                name: None,
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            }],
+            ..ChatReq::default()
         };
         assert!(bad_role.validate().is_err());
+    }
+
+    #[test]
+    fn openai_tool_history_accepts_null_and_counts_arguments() {
+        let req: ChatReq = serde_json::from_value(serde_json::json!({
+            "model":"m","stream":true,"stream_options":{"include_usage":true},
+            "reasoning_effort":"high",
+            "messages":[{"role":"assistant","content":null,"tool_calls":[{
+                "id":"call_1","type":"function","function":{"name":"read","arguments":serde_json::json!({"path":"x".repeat(600)}).to_string()}
+            }]},{"role":"tool","tool_call_id":"call_1","content":"ok"}]
+        })).unwrap();
+        assert!(req.validate().is_ok());
+        assert!(req.estimate_prompt_tokens() > 200);
+        assert!(serde_json::to_value(&req).unwrap()["messages"][0]["content"].is_null());
+        let bad: ChatReq = serde_json::from_str(r#"{"model":"m","messages":[{"role":"user","content":null}]}"#).unwrap();
+        assert!(bad.validate().is_err());
+        let invalid = r#"{"model":"m","messages":[{"role":"user","content":"ok"}],"stream_options":{"include_usage":true,"unknown":1}}"#;
+        assert!(serde_json::from_str::<ChatReq>(invalid).is_err());
     }
 
     #[test]

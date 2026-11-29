@@ -2138,6 +2138,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "relay-protocol"
+version = "0.1.0"
+dependencies = [
+ "relay-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "relay-proxy"
 version = "0.1.0"
 dependencies = [
@@ -2165,6 +2174,7 @@ dependencies = [
  "futures-util",
  "relay-core",
  "relay-engine",
+ "relay-protocol",
  "relay-risk",
  "reqwest",
  "serde",

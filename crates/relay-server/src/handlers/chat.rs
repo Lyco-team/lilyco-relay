@@ -10,10 +10,11 @@ use axum::Json;
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use relay_core::{
-    AnthropicMsgReq, ChatReq, ClientIp, EmbeddingReq, ImageGenReq, PricingRate, RelayError,
+    ChatReq, ClientIp, EmbeddingReq, ImageGenReq, PricingRate, RelayError,
     RerankReq, TokenUsage, UserRolePolicy,
 };
 use relay_engine::{HoldReceipt, UpstreamReply};
+use relay_protocol::AnthropicMsgReq;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -188,6 +189,26 @@ async fn open_chat_stream_pipeline(
     }
 }
 
+/// Estimate streamed text and tool argument bytes when the provider omits usage.
+fn stream_output_chars(value: &serde_json::Value) -> u64 {
+    let Some(choices) = value.get("choices").and_then(|v| v.as_array()) else {
+        return 0;
+    };
+    choices.iter().map(|choice| {
+        let delta = &choice["delta"];
+        let text = ["content", "reasoning_content"].iter().map(|key|
+            delta[key].as_str().map_or(0, str::len)
+        ).sum::<usize>();
+        let tool = delta["tool_calls"].as_array().map_or(0, |calls| {
+            calls.iter().map(|call| {
+                call["function"]["name"].as_str().map_or(0, str::len)
+                    + call["function"]["arguments"].as_str().map_or(0, str::len)
+            }).sum::<usize>()
+        });
+        (text + tool) as u64
+    }).sum()
+}
+
 pub async fn api_openai_chat(
     State(st): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -205,45 +226,56 @@ pub async fn api_openai_chat(
                 Err(e) => return st.err_response(&headers, e),
             };
         let ledger = st.ledger.clone();
+        let expose_usage = req.stream_options.as_ref().is_none_or(|options| options.include_usage);
         let stream = async_stream::stream! {
             let mut es = upstream_resp.bytes_stream().eventsource();
             let mut final_usage: Option<TokenUsage> = None;
             let mut est_chars: u64 = 0;
             let mut saw_done = false;
             while let Some(item) = es.next().await {
-                if let Ok(ev) = item {
-                    let data = ev.data;
-                    if data.trim() == "[DONE]" {
-                        saw_done = true;
-                        yield Ok::<Event, Infallible>(Event::default().data("[DONE]"));
-                        break;
-                    }
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&data) {
-                        if let Some(u) = v.get("usage")
-                            && u.is_object()
-                        {
-                            let p = u.get("prompt_tokens").and_then(|x| x.as_u64()).unwrap_or(prompt_est);
-                            let c = u.get("completion_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
-                            if p > 0 || c > 0 {
-                                final_usage = Some(TokenUsage { prompt_tokens: p, completion_tokens: c });
-                            }
-                        }
-                        if let Some(delta) = v.pointer("/choices/0/delta/content").and_then(|x| x.as_str()) {
-                            est_chars = est_chars.saturating_add(delta.len() as u64);
-                        }
-                    }
-                    yield Ok::<Event, Infallible>(Event::default().data(data));
+                let Ok(ev) = item else { break; };
+                let data = ev.data;
+                if data.trim() == "[DONE]" {
+                    saw_done = true;
+                    break;
                 }
-            }
-            if !saw_done {
-                yield Ok::<Event, Infallible>(Event::default().data("[DONE]"));
+                let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&data) else { break; };
+                if value.get("error").is_some() {
+                    break;
+                }
+                if let Some(u) = value.get("usage").filter(|u| u.is_object()) {
+                    let p = u.get("prompt_tokens").and_then(|x| x.as_u64()).unwrap_or(prompt_est);
+                    let c = u.get("completion_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                    final_usage = Some(TokenUsage { prompt_tokens: p, completion_tokens: c });
+                }
+                est_chars = est_chars.saturating_add(stream_output_chars(&value));
+                if !expose_usage {
+                    let usage_only = value.get("usage").is_some_and(|u| u.is_object())
+                        && value.get("choices").and_then(|v| v.as_array()).is_some_and(|c| c.is_empty());
+                    if usage_only {
+                        continue;
+                    }
+                    if let Some(object) = value.as_object_mut() {
+                        object.remove("usage");
+                    }
+                }
+                yield Ok::<Event, Infallible>(Event::default().data(value.to_string()));
             }
             let usage = final_usage.unwrap_or(TokenUsage {
                 prompt_tokens: prompt_est,
                 completion_tokens: (est_chars / 3).max(1),
             });
             let actual = billing.policy.apply_discount(billing.rate.calculate_credits(usage));
-            let _ = ledger.settle_hold(&billing.hold, &billing.model_id, usage, actual).await;
+            let settlement = ledger.settle_hold(&billing.hold, &billing.model_id, usage, actual).await;
+            // Only advertise successful completion once the upstream terminator and settlement are confirmed.
+            if saw_done && settlement.is_ok() {
+                yield Ok::<Event, Infallible>(Event::default().data("[DONE]"));
+            } else {
+                let message = if settlement.is_err() { "stream billing settlement failed" } else { "upstream stream ended before completion" };
+                yield Ok::<Event, Infallible>(Event::default().data(json!({
+                    "error":{"type":"server_error","message":message}
+                }).to_string()));
+            }
         };
         let mut resp = Sse::new(stream).keep_alive(KeepAlive::default()).into_response();
         resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
@@ -254,14 +286,26 @@ pub async fn api_openai_chat(
         Ok(r) => r,
         Err(e) => return st.err_response(&headers, e),
     };
+    let mut message = json!({
+        "role": "assistant",
+        "content": if reply.output.text.is_empty() {
+            serde_json::Value::Null
+        } else {
+            json!(reply.output.text)
+        }
+    });
+    if !reply.output.tool_calls.is_empty() {
+        message["tool_calls"] = json!(reply.output.tool_calls);
+    }
+    let finish_reason = reply.output.finish_reason.as_deref().unwrap_or("stop");
     Json(json!({
         "id": reply.id,
         "object": "chat.completion",
         "model": reply.model,
         "choices": [{
             "index": 0,
-            "message": { "role": "assistant", "content": reply.content },
-            "finish_reason": "stop"
+            "message": message,
+            "finish_reason": finish_reason
         }],
         "usage": {
             "prompt_tokens": reply.usage.prompt_tokens,
@@ -298,13 +342,39 @@ pub async fn api_anthropic_messages(
         Ok(r) => r,
         Err(e) => return st.err_response(&headers, e),
     };
+    let mut content = Vec::new();
+    if !reply.output.text.is_empty() {
+        content.push(json!({ "type": "text", "text": reply.output.text }));
+    }
+    for call in reply.output.tool_calls {
+        let input: serde_json::Value = match serde_json::from_str::<serde_json::Value>(&call.function.arguments) {
+            Ok(value) if value.is_object() => value,
+            _ => return st.err_response(
+                &headers,
+                RelayError::UpstreamFailed("upstream returned invalid tool-call JSON".into()),
+            ),
+        };
+        content.push(json!({
+            "type": "tool_use",
+            "id": call.id,
+            "name": call.function.name,
+            "input": input
+        }));
+    }
+    let stop_reason = match reply.output.finish_reason.as_deref() {
+        Some("tool_calls") => "tool_use",
+        Some("length") => "max_tokens",
+        Some("content_filter") => "refusal",
+        _ => "end_turn",
+    };
     Json(json!({
         "id": reply.id,
         "type": "message",
         "role": "assistant",
         "model": reply.model,
-        "content": [{ "type": "text", "text": reply.content }],
-        "stop_reason": "end_turn",
+        "content": content,
+        "stop_reason": stop_reason,
+        "stop_sequence": serde_json::Value::Null,
         "usage": {
             "input_tokens": reply.usage.prompt_tokens,
             "output_tokens": reply.usage.completion_tokens
