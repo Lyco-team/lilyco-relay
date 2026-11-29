@@ -1,4 +1,6 @@
+mod analytics;
 mod channels;
+pub use analytics::{RequestMetrics, RouteIdentity, UsageObservation, RequestTiming, RequestOutcome};
 mod ops;
 mod wallet;
 
@@ -179,6 +181,20 @@ impl RelayLedger {
                 status TEXT NOT NULL,
                 created_unix INTEGER NOT NULL
             )",
+            "CREATE TABLE IF NOT EXISTS relay_request_metrics (
+                id TEXT PRIMARY KEY,
+                provider TEXT,
+                channel_id TEXT,
+                outcome TEXT NOT NULL,
+                latency_ms INTEGER,
+                first_token_ms INTEGER,
+                cache_read INTEGER,
+                cache_write INTEGER,
+                cost_usd_micros INTEGER,
+                reported_usage INTEGER NOT NULL DEFAULT 0
+            )",
+            "CREATE INDEX IF NOT EXISTS relay_usage_by_owner_time ON relay_usage_logs(username, created_unix)",
+            "CREATE INDEX IF NOT EXISTS relay_usage_by_time ON relay_usage_logs(created_unix)",
             "CREATE TABLE IF NOT EXISTS relay_affiliate_logs (
                 order_id TEXT PRIMARY KEY,
                 referrer TEXT NOT NULL,

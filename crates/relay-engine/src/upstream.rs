@@ -12,7 +12,7 @@ use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 
 use crate::gemini_adapter;
-use crate::ledger::LiveChannel;
+use crate::ledger::{LiveChannel, RouteIdentity, RequestMetrics, RequestOutcome, RequestTiming, UsageObservation};
 use crate::vertex_auth::VertexAuth;
 
 fn global_vertex_auth() -> &'static VertexAuth {
@@ -41,6 +41,8 @@ pub struct UpstreamReply {
     pub model: String,
     pub output: AssistantOutput,
     pub usage: TokenUsage,
+    #[serde(skip)]
+    pub metrics: RequestMetrics,
 }
 
 #[derive(Deserialize)]
@@ -516,7 +518,7 @@ impl UpstreamRouter {
                 .header("HTTP-Referer", "https://dev.lain42.top")
                 .header("X-Title", "Lilyco Relay");
         }
-        let resp = builder.send().await.map_err(|_| {
+        let mut resp = builder.send().await.map_err(|_| {
             self.trip_cooldown(&ch.id, 30);
             RelayError::UpstreamFailed(format!("upstream {} stream connect timeout", ch.id))
         })?;
@@ -527,6 +529,7 @@ impl UpstreamRouter {
             }
             return Err(RelayError::UpstreamFailed(format!("upstream {} stream HTTP {}", ch.id, status.as_u16())));
         }
+        resp.extensions_mut().insert(RouteIdentity { provider: ch.provider.clone(), channel_id: ch.id.clone() });
         Ok(resp)
     }
 
@@ -559,6 +562,7 @@ impl UpstreamRouter {
         req: &ChatReq,
         api_key: &str,
     ) -> Result<UpstreamReply, RelayError> {
+        let started = std::time::Instant::now();
         let url = format!("{}/chat/completions", ch.base_url.trim_end_matches('/'));
         let payload = ChatReq {
             model: Self::resolve_upstream_model(ch, model),
@@ -600,6 +604,7 @@ impl UpstreamRouter {
             .map_err(|_| RelayError::UpstreamFailed("invalid upstream json".into()))?;
         let normalized = relay_protocol::cc_switch::unwrap_chat_completion_envelope(raw);
         let reported_usage = relay_protocol::cc_switch::parse_usage(&normalized);
+        let observed = UsageObservation::from_response(&normalized, Some(&ch.provider));
         let parsed: OpenAiResp = serde_json::from_value(normalized)
             .map_err(|_| RelayError::UpstreamFailed("invalid upstream chat response".into()))?;
         let choice = parsed.choices.and_then(|mut choices| choices.pop());
@@ -632,6 +637,8 @@ impl UpstreamRouter {
             model: model.id.clone(),
             output: AssistantOutput { text, tool_calls, finish_reason },
             usage,
+            metrics: RequestMetrics { route: Some(RouteIdentity { provider: ch.provider.clone(), channel_id: ch.id.clone() }), usage: observed,
+                timing: RequestTiming { latency_ms: Some(started.elapsed().as_millis() as u64), first_token_ms: None }, outcome: RequestOutcome::Success },
         })
     }
 
@@ -780,14 +787,18 @@ impl UpstreamRouter {
                 .ok_or_else(|| RelayError::UpstreamFailed("Responses channel credential unavailable".into()))?;
             let mut payload = body.clone();
             payload["model"] = serde_json::json!(Self::resolve_upstream_model(ch,model));
-            return self.send_responses_stream(&ch.base_url,&key,&payload).await;
+            let mut response = self.send_responses_stream(&ch.base_url,&key,&payload).await?;
+            response.extensions_mut().insert(RouteIdentity { provider: ch.provider.clone(), channel_id: ch.id.clone() });
+            return Ok(response);
         }
         for ch in pool {
             if self.is_cooled(&ch.id) || !self.try_consume_channel_quota(ch) { continue; }
             let effective = apply_channel_mapping(ch, model);
             let mut payload = body.clone();
             payload["model"] = serde_json::json!(effective.upstream_model);
-            return self.send_responses_stream(&ch.base_url,ch.api_key.expose_secret(),&payload).await;
+            let mut response = self.send_responses_stream(&ch.base_url,ch.api_key.expose_secret(),&payload).await?;
+            response.extensions_mut().insert(RouteIdentity { provider: ch.provider.clone(), channel_id: ch.id.clone() });
+            return Ok(response);
         }
         Err(RelayError::UpstreamFailed("no live Responses channel".into()))
     }

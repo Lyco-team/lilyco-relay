@@ -9,7 +9,7 @@ use relay_core::{
     ChatReq, ClientIp, EmbeddingReq, ImageGenReq, PricingRate, RelayError,
     RerankReq, TokenUsage,
 };
-use relay_engine::UpstreamReply;
+use relay_engine::{UpstreamReply, RequestMetrics, RequestOutcome, RequestTiming, UsageObservation};
 use super::stream::{BillingGuard, StreamBilling, StreamMode, stream_response};
 use relay_protocol::AnthropicMsgReq;
 use serde::Deserialize;
@@ -103,9 +103,13 @@ where
     let hold = st.ledger.pre_hold_paid(&key_rec, est_hold).await?;
 
     let pool = st.ledger.find_live_channels_with_owner(&model.id, &model.channel_id).await.unwrap_or_default();
+    let started = std::time::Instant::now();
+    let mut metrics = RequestMetrics { route: None, usage: UsageObservation::default(),
+        timing: RequestTiming::default(), outcome: RequestOutcome::Failed };
     let result = match st.router.call_chat_with_pool(&model, req, &pool).await {
         Ok(reply) => {
             let usage = reply.usage;
+            metrics = reply.metrics.clone();
             finalize(reply).await.map(|output| (output, usage))
         }
         Err(error) => Err(error),
@@ -113,11 +117,13 @@ where
     match result {
         Ok((output, usage)) => {
             let actual = policy.apply_discount(rate.calculate_credits(usage));
-            let _ = st.ledger.settle_hold(&hold, &model.id, usage, actual).await;
+            st.ledger.settle_hold_with_metrics(&hold, (&model.id, usage, actual), Some(metrics)).await?;
             Ok(output)
         }
         Err(e) => {
-            let _ = st.ledger.refund_hold(&hold, &model.id).await;
+            metrics.outcome = RequestOutcome::Failed;
+            metrics.timing.latency_ms = Some(started.elapsed().as_millis() as u64);
+            st.ledger.settle_hold_with_metrics(&hold, (&model.id, TokenUsage::default(), 0), Some(metrics)).await?;
             Err(e)
         }
     }
@@ -176,6 +182,7 @@ async fn open_chat_stream_pipeline(
     match st.router.open_chat_stream_with_pool(&model, req, &pool).await {
         Ok(resp) => Ok((resp, guard)),
         Err(e) => {
+            guard.set_outcome(RequestOutcome::Failed);
             guard.settle().await?;
             Err(e)
         }
@@ -482,6 +489,7 @@ pub async fn api_openai_responses(
         return match st.router.open_responses_stream(&model,&body,&pool).await {
             Ok(resp) => super::stream::responses_stream(resp,guard),
             Err(e) => {
+                guard.set_outcome(RequestOutcome::Failed);
                 if let Err(settle) = guard.settle().await { return st.err_response(&headers,settle); }
                 st.err_response(&headers,e)
             }
@@ -493,7 +501,7 @@ pub async fn api_openai_responses(
     };
     let pool = st.ledger.find_live_channels_with_owner(&model.id, &model.channel_id).await.unwrap_or_default();
     match st.router.forward_json_endpoint_with_pool(&model, "responses", &body, &pool).await {
-        Ok(val) => {
+        Ok(mut val) => {
             let usage = relay_protocol::cc_switch::parse_usage(&val)
                 .map(|u| u.billing_usage())
                 .unwrap_or(TokenUsage { prompt_tokens: est_tokens, completion_tokens: 128 });
@@ -501,6 +509,7 @@ pub async fn api_openai_responses(
             if let Err(e) = st.ledger.settle_hold(&hold, &model.id, usage, actual).await {
                 return st.err_response(&headers,e);
             }
+            super::stream::strip_upstream_cost(&mut val);
             Json(val).into_response()
         }
         Err(e) => {
@@ -592,7 +601,7 @@ pub async fn api_gemini_v1beta(
     };
     let pool = st.ledger.find_live_channels_with_owner(&model.id, &model.channel_id).await.unwrap_or_default();
     match st.router.call_gemini_v1beta_with_pool(&model, action, &body, &pool).await {
-        Ok(val) => {
+        Ok(mut val) => {
             let usage = relay_protocol::cc_switch::parse_usage(&val)
                 .map(|u| u.billing_usage())
                 .unwrap_or(TokenUsage { prompt_tokens: est_tokens, completion_tokens: 128 });
@@ -603,6 +612,7 @@ pub async fn api_gemini_v1beta(
             };
             let actual = policy.apply_discount(raw_actual);
             let _ = st.ledger.settle_hold(&hold, &model.id, usage, actual).await;
+            super::stream::strip_upstream_cost(&mut val);
             Json(val).into_response()
         }
         Err(e) => {

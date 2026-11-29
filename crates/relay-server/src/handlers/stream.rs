@@ -5,7 +5,7 @@ use axum::response::{IntoResponse, Response, sse::{Event, KeepAlive, Sse}};
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use relay_core::{PricingRate, RelayError, TokenUsage, UserRolePolicy};
-use relay_engine::{HoldReceipt, RelayLedger};
+use relay_engine::{HoldReceipt, RelayLedger, RequestMetrics, RouteIdentity, RequestOutcome, RequestTiming, UsageObservation};
 use relay_protocol::{AnthropicEvent, AnthropicStream};
 use serde_json::{Value, json};
 
@@ -33,22 +33,48 @@ impl StreamUsage {
     }
 }
 
+struct StreamObservation {
+    started: std::time::Instant,
+    metrics: RequestMetrics,
+}
+
 pub(super) struct BillingGuard {
     ledger: RelayLedger,
     billing: Option<StreamBilling>,
     usage: StreamUsage,
+    observation: StreamObservation,
 }
 
 impl BillingGuard {
     pub fn new(ledger: RelayLedger, billing: StreamBilling, prompt_est: u64) -> Self {
         Self { ledger, billing: Some(billing), usage: StreamUsage {
             prompt_est, upstream: None, chars: 0, observed: false,
-        }}
+        }, observation: StreamObservation { started: std::time::Instant::now(), metrics: RequestMetrics {
+            route: None, usage: UsageObservation::default(), timing: RequestTiming::default(), outcome: RequestOutcome::Cancelled,
+        }}}
+    }
+
+    pub(super) fn set_outcome(&mut self, outcome: RequestOutcome) {
+        self.observation.metrics.outcome = outcome;
+    }
+
+    fn set_route(&mut self, upstream: &reqwest::Response) {
+        self.observation.metrics.route = upstream.extensions().get::<RouteIdentity>().cloned();
     }
 
     pub(super) fn observe(&mut self, value: &Value) {
         self.usage.observed = true;
-        self.usage.chars = self.usage.chars.saturating_add(stream_output_chars(value));
+        let chars = stream_output_chars(value);
+        self.usage.chars = self.usage.chars.saturating_add(chars);
+        if chars > 0 && self.observation.metrics.timing.first_token_ms.is_none() {
+            self.observation.metrics.timing.first_token_ms = Some(self.observation.started.elapsed().as_millis() as u64);
+        }
+        let new = UsageObservation::from_response(value, self.observation.metrics.route.as_ref().map(|v|v.provider.as_str()));
+        let stored = &mut self.observation.metrics.usage;
+        if new.cache_read.is_some() { stored.cache_read = new.cache_read; }
+        if new.cache_write.is_some() { stored.cache_write = new.cache_write; }
+        if new.cost_usd_micros.is_some() { stored.cost_usd_micros = new.cost_usd_micros; }
+        stored.reported |= new.reported;
         if let Some(usage) = relay_protocol::cc_switch::parse_usage(value) {
             self.usage.upstream = Some(usage.billing_usage());
         }
@@ -61,8 +87,10 @@ impl BillingGuard {
         let actual = if self.usage.observed {
             billing.policy.apply_discount(billing.rate.calculate_credits(usage))
         } else { 0 };
+        let mut metrics = self.observation.metrics.clone();
+        metrics.timing.latency_ms = Some(self.observation.started.elapsed().as_millis() as u64);
         Some(tokio::spawn(async move {
-            let result = ledger.settle_hold(&billing.hold, &billing.model_id, usage, actual).await;
+            let result = ledger.settle_hold_with_metrics(&billing.hold, (&billing.model_id, usage, actual), Some(metrics)).await;
             if result.is_err() {
                 eprintln!("relay stream settlement failed; receipt requires reconciliation");
             }
@@ -90,24 +118,24 @@ impl Drop for BillingGuard {
 
 /// Native Responses uses typed event names and terminal response objects, not [DONE].
 pub(super) fn responses_stream(upstream: reqwest::Response, mut guard: BillingGuard) -> Response {
+    guard.set_route(&upstream);
     let stream = async_stream::stream! {
         let mut es = upstream.bytes_stream().eventsource();
         let mut terminal = false;
         while let Some(item) = es.next().await {
             let Ok(ev) = item else { break; };
-            let Ok(value) = serde_json::from_str::<Value>(&ev.data) else { break; };
-            let Some(kind) = value["type"].as_str() else { break; };
+            let Ok(mut value) = serde_json::from_str::<Value>(&ev.data) else { break; };
+            let Some(kind) = value["type"].as_str().map(str::to_owned) else { break; };
             if !kind.starts_with("response.") && kind != "error" { break; }
             if kind == "error" || kind == "response.failed" {
                 // Never expose upstream credentials or error payloads.
                 break;
             }
             guard.observe(&value);
-            if matches!(kind, "response.output_text.delta" | "response.function_call_arguments.delta" | "response.reasoning_summary_text.delta" | "response.reasoning_text.delta") {
-                guard.usage.chars = guard.usage.chars.saturating_add(value["delta"].as_str().map_or(0,str::len) as u64);
-            }
-            if matches!(kind, "response.completed" | "response.incomplete") {
+            strip_upstream_cost(&mut value);
+            if matches!(kind.as_str(), "response.completed" | "response.incomplete") {
                 terminal = true;
+                guard.set_outcome(if kind == "response.completed" { RequestOutcome::Success } else { RequestOutcome::Incomplete });
                 if guard.settle().await.is_ok() {
                     yield Ok::<Event, Infallible>(Event::default().event(kind).data(value.to_string()));
                 } else {
@@ -118,6 +146,7 @@ pub(super) fn responses_stream(upstream: reqwest::Response, mut guard: BillingGu
             yield Ok::<Event, Infallible>(Event::default().event(kind).data(value.to_string()));
         }
         if !terminal {
+            guard.set_outcome(RequestOutcome::Failed);
             let _ = guard.settle().await;
             yield Ok::<Event, Infallible>(Event::default().event("error").data(json!({"type":"error","code":"upstream_error","message":"Responses stream ended without a terminal event"}).to_string()));
         }
@@ -134,6 +163,9 @@ pub(super) enum StreamMode {
 }
 
 fn stream_output_chars(value: &Value) -> u64 {
+    if matches!(value["type"].as_str(), Some("response.output_text.delta" | "response.function_call_arguments.delta" | "response.reasoning_summary_text.delta" | "response.reasoning_text.delta")) {
+        return value["delta"].as_str().map_or(0,str::len) as u64;
+    }
     let Some(choices) = value["choices"].as_array() else { return 0; };
     choices.iter().map(|choice| {
         let delta = &choice["delta"];
@@ -163,7 +195,17 @@ fn stream_error(mode: &StreamMode, message: &str) -> Event {
     }
 }
 
+pub(super) fn strip_upstream_cost(value: &mut Value) {
+    // Only protocol metadata, never recursively rewrite user tool arguments/content.
+    for path in ["/usage", "/response/usage", "/data/usage"] {
+        if let Some(usage) = value.pointer_mut(path).and_then(Value::as_object_mut) {
+            for key in ["cost", "cost_details", "upstream_inference_cost", "total_cost", "cost_usd"] { usage.remove(key); }
+        }
+    }
+}
+
 fn openai_event(mut value: Value, expose_usage: bool) -> Option<Event> {
+    strip_upstream_cost(&mut value);
     if !expose_usage {
         let usage_only = value["usage"].is_object() && value["choices"].as_array().is_some_and(|c| c.is_empty());
         if usage_only { return None; }
@@ -173,6 +215,7 @@ fn openai_event(mut value: Value, expose_usage: bool) -> Option<Event> {
 }
 
 pub(super) fn stream_response(upstream: reqwest::Response, mut guard: BillingGuard, mode: StreamMode) -> Response {
+    guard.set_route(&upstream);
     let stream = async_stream::stream! {
         let mut es = upstream.bytes_stream().eventsource();
         let mut translator = AnthropicStream::default();
@@ -220,6 +263,7 @@ pub(super) fn stream_response(upstream: reqwest::Response, mut guard: BillingGua
                 }
             }
         } else { Vec::new() };
+        guard.set_outcome(if saw_done { RequestOutcome::Success } else { RequestOutcome::Failed });
         let settled = guard.settle().await.is_ok();
         if saw_done && settled {
             match mode {

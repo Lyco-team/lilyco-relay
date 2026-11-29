@@ -246,6 +246,14 @@ impl RelayLedger {
         usage: TokenUsage,
         actual_credits: u64,
     ) -> Result<(), RelayError> {
+        self.settle_hold_with_metrics(hold, (model, usage, actual_credits), None).await
+    }
+
+    pub async fn settle_hold_with_metrics(
+        &self, hold: &HoldReceipt, settlement: (&str, TokenUsage, u64),
+        metrics: Option<super::RequestMetrics>,
+    ) -> Result<(), RelayError> {
+        let (model, usage, actual_credits) = settlement;
         // A dedicated connection prevents unrelated queries on the shared ledger
         // connection from becoming part of this transaction.
         let mut conn = self._db.connect().map_err(map_db)?;
@@ -261,6 +269,17 @@ impl RelayLedger {
         if inserted == 0 {
             tx.commit().await.map_err(map_db)?;
             return Ok(());
+        }
+        if let Some(m) = metrics {
+            let route = m.route.as_ref();
+            let as_i64 = |v: Option<u64>| v.and_then(|n| i64::try_from(n).ok());
+            tx.execute(
+                "INSERT INTO relay_request_metrics (id,provider,channel_id,outcome,latency_ms,first_token_ms,cache_read,cache_write,cost_usd_micros,reported_usage)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                turso::params![hold.hold_id.as_str(),route.map(|r|r.provider.as_str()),route.map(|r|r.channel_id.as_str()),
+                    m.outcome.as_str(),as_i64(m.timing.latency_ms),as_i64(m.timing.first_token_ms),
+                    as_i64(m.usage.cache_read),as_i64(m.usage.cache_write),as_i64(m.usage.cost_usd_micros),i64::from(m.usage.reported)],
+            ).await.map_err(map_db)?;
         }
         if actual_credits < hold.held_credits {
             let refund = hold.held_credits - actual_credits;

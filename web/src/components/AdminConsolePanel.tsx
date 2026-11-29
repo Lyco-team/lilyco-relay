@@ -23,6 +23,7 @@ import {
   adminListChannels,
   adminListUsers,
   adminProbeChannel,
+  adminProbeAllChannels,
   adminResetModelPricing,
   adminSyncModels,
   adminTopupUser,
@@ -397,6 +398,12 @@ export function AdminConsolePanel({
             </div>
             {adminTab === "channels" && (
               <div style={{ display: "flex", gap: 8 }}>
+                <button type="button" className="btn btn-sm" disabled={!hasAuth || busy} onClick={async()=>{
+                  setBusy(true);
+                  try { const r=await adminProbeAllChannels(jwt,adminKey);setProbeMap(Object.fromEntries(r.results.map(v=>[v.id,v])));onToast("探活完成："+r.results.filter(v=>v.ok).length+"/"+r.results.length+" 在线"); }
+                  catch(e){onToast("批量探活失败："+(e as Error).message);}
+                  finally{setBusy(false);}
+                }}><Activity size={14}/> 批量健康检测</button>
                 <button
                   type="button"
                   className="btn btn-sm"
