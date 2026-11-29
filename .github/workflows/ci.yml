@@ -11,12 +11,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: lilyco-safe
+      - uses: actions/checkout@v4
+        with:
+          repository: lilyco-42/ysm-web
+          path: ysm-web
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
       - name: Check formatting & clippy
+        working-directory: lilyco-safe
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run full workspace unit & E2E tests
+        working-directory: lilyco-safe
         run: cargo test --workspace
 
   cross-platform-zigbuild:
@@ -30,6 +38,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: lilyco-safe
+      - uses: actions/checkout@v4
+        with:
+          repository: lilyco-42/ysm-web
+          path: ysm-web
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -37,6 +51,7 @@ jobs:
       - uses: cargo-bins/cargo-binstall@main
       - run: cargo binstall -y cargo-zigbuild
       - name: Build ${{ matrix.target }}
+        working-directory: lilyco-safe
         run: cargo zigbuild --release --target ${{ matrix.target }} -p relay-server
 
   wasm-core-check:
@@ -44,8 +59,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: lilyco-safe
+      - uses: actions/checkout@v4
+        with:
+          repository: lilyco-42/ysm-web
+          path: ysm-web
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
       - name: Verify relay-core compiles to WASM
+        working-directory: lilyco-safe
         run: cargo check -p relay-core --target wasm32-unknown-unknown
