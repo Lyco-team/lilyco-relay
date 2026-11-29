@@ -47,3 +47,11 @@ MIT 许可与版权：third_party/cc-switch/LICENSE。参考源码位于 ~/code/
 - 已验证开放的 HTTP 子集：stateless 字符串或消息 input、普通 function 工具及文本工具结果、工具 ID 重放、支持模型的 reasoning.effort、流式与非流式、工具参数分片、异常截断。模型图片输入的转换内核已有原版测试，但真实渠道视觉验收未做。严格 DTO 暂拒绝不能安全表达的字段，如 server-stored previous_response_id/store:true、加密 reasoning history、远程 compaction、内置工具、strict:true、未支持的 request fields。不能将全部已移入的上游内核等同于全部对外能力；未来按明确能力与安全审查放开。
 - 上游 transform_codex_chat/tests.rs 中两项依赖未移植 Anthropic converter 的整项跨协议测试暂未导入，名称保存在 transform_codex_chat/deferred-tests.txt；没有改动原测试断言来刷绿。原版保留 261 项测试，本轮新增 Relay 边界 2 项及 HTTP 1 项；协议 289 项、全 workspace 320 项通过（YSM_ENGINE_DIR 指向已恢复的本机引擎），cargo check --workspace --locked 通过。
 - 本机未调用真实付费供应商，未修改线上渠道或配置，未部署。后续优先 Codex/Anthropic 双向与 SSE 内核、Gemini 协议、真实 Thinking 与媒体适配、全量 CC Switch 用量/成本和 dev 真机验收。
+
+
+## Codex CLI compatibility on dev Gemini channels
+
+- Codex CLI 0.172.0 actual request captured using a temporary isolated loopback fixture; no real account configuration or credentials used. Native web search and reasoning summaries disabled in this stateless compatibility profile.
+- gemini_openai routes Responses to the existing CC Switch Chat converter. No existing channel provider or model configuration needs rewriting. Native Responses channels remain unchanged.
+- Validate bounded client_metadata and prompt_cache_key as local-only hints; never forward them. Accept namespace function tool lists through the vendored converter, reject duplicate identities and unsupported tools. Allow the CLI default optional encrypted-content selector only with no requested reasoning effort and no encrypted history; never synthesize encrypted state. Unknown fields remain rejected.
+- Tests: 322 default workspace tests passed; separate ignored real Codex CLI smoke test passed against an isolated mock upstream and test ledger. Real provider quota, multi-turn tool use on dev, and full encrypted reasoning remain unverified.

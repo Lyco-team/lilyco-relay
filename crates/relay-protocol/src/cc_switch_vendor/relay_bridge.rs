@@ -109,6 +109,104 @@ fn validate_input(input: &Value) -> Result<(), RelayError> {
     Ok(())
 }
 
+// Codex CLI sends client-only correlation and cache hints even for stateless
+// providers. Validate their shapes and never forward identifiers to another tenant.
+fn validate_client_hints(body: &Value) -> Result<(), RelayError> {
+    if let Some(key) = body.get("prompt_cache_key") {
+        if !key
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && s.len() <= 256)
+        {
+            return Err(invalid());
+        }
+    }
+    if let Some(metadata) = body.get("client_metadata") {
+        keys(
+            metadata,
+            &[
+                "root_turn_id",
+                "session_id",
+                "thread_id",
+                "turn_id",
+                "x-codex-installation-id",
+                "x-codex-turn-metadata",
+                "x-codex-window-id",
+            ],
+        )?;
+        if !metadata.as_object().is_some_and(|m| {
+            m.values()
+                .all(|v| v.as_str().is_some_and(|s| s.len() <= 8192))
+        }) {
+            return Err(invalid());
+        }
+    }
+    // Optional response expansion, not permission to fabricate encrypted state.
+    // Only allow the CLI's default selector for a no-reasoning stateless request.
+    if let Some(include) = body.get("include") {
+        if !include.as_array().is_some_and(|a| {
+            a.is_empty()
+                || (a.len() == 1
+                    && a[0] == "reasoning.encrypted_content"
+                    && body
+                        .get("reasoning")
+                        .is_none_or(|r| r.as_object().is_some_and(|m| m.is_empty())))
+        }) {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+fn validate_function(tool: &Value) -> Result<(), RelayError> {
+    keys(
+        tool,
+        &["type", "name", "description", "parameters", "strict"],
+    )?;
+    if tool["type"] != "function"
+        || !tool["name"].as_str().is_some_and(|s| !s.trim().is_empty())
+        || !tool["parameters"].is_object()
+        || tool.get("strict").is_some_and(|v| v != &Value::Bool(false))
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn validate_tools(tools: &Value) -> Result<usize, RelayError> {
+    let mut identities = std::collections::HashSet::new();
+    let tools = tools.as_array().ok_or_else(invalid)?;
+    for tool in tools {
+        if tool["type"] == "namespace" {
+            keys(tool, &["type", "name", "description", "tools"])?;
+            let ns = tool["name"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty() && s.len() <= 128)
+                .ok_or_else(invalid)?;
+            for child in tool["tools"]
+                .as_array()
+                .filter(|a| !a.is_empty())
+                .ok_or_else(invalid)?
+            {
+                validate_function(child)?;
+                let name = child["name"].as_str().ok_or_else(invalid)?;
+                if !identities.insert((Some(ns), name)) {
+                    return Err(invalid());
+                }
+            }
+        } else {
+            validate_function(tool)?;
+            let name = tool["name"].as_str().ok_or_else(invalid)?;
+            if !identities.insert((None, name)) {
+                return Err(invalid());
+            }
+        }
+    }
+    if identities.len() > 128 {
+        return Err(invalid());
+    }
+    Ok(identities.len())
+}
+
 #[derive(Clone)]
 pub struct CodexChatBridge {
     context: CodexToolContext,
@@ -131,6 +229,9 @@ impl CodexChatBridge {
                 "top_p",
                 "reasoning",
                 "store",
+                "client_metadata",
+                "prompt_cache_key",
+                "include",
             ],
         )?;
         if body.get("store").is_some_and(|v| v != &Value::Bool(false))
@@ -139,30 +240,31 @@ impl CodexChatBridge {
             return Err(invalid());
         }
         validate_input(&body["input"])?;
-        if let Some(tools) = body.get("tools") {
-            for t in tools.as_array().ok_or_else(invalid)? {
-                keys(t, &["type", "name", "description", "parameters", "strict"])?;
-                if t["type"] != "function"
-                    || !t["name"].is_string()
-                    || !t["parameters"].is_object()
-                    || t.get("strict").is_some_and(|v| v != &Value::Bool(false))
-                {
-                    return Err(invalid());
-                }
-            }
-        }
+        validate_client_hints(body)?;
+        let tool_count = body
+            .get("tools")
+            .map(validate_tools)
+            .transpose()?
+            .unwrap_or(0);
         if let Some(reasoning) = body.get("reasoning") {
             keys(reasoning, &["effort"])?;
-            if !reasoning["effort"].is_string() {
+            if reasoning.get("effort").is_some_and(|v| !v.is_string()) {
                 return Err(invalid());
             }
         }
         let mut request = body.clone();
         request["model"] = upstream_model.into();
+        if let Some(obj) = request.as_object_mut() {
+            for hint in ["client_metadata", "prompt_cache_key", "include"] {
+                obj.remove(hint);
+            }
+        }
         let context = build_codex_tool_context_from_request(&request);
         let mut converted = responses_to_chat_completions_with_reasoning(request, None, false)
             .map_err(|_| invalid())?;
-        if body.get("reasoning").is_some() && converted.get("reasoning_effort").is_none() {
+        if body.pointer("/reasoning/effort").is_some()
+            && converted.get("reasoning_effort").is_none()
+        {
             return Err(invalid());
         }
         // A false strict flag is already enforced by allowing only strict=false above.
@@ -185,6 +287,9 @@ impl CodexChatBridge {
         }
         let req: ChatReq = serde_json::from_value(checked).map_err(|_| invalid())?;
         req.validate()?;
+        if req.tools.len() != tool_count {
+            return Err(invalid());
+        }
         // Do not allow desktop history repair to silently replace malformed tool calls.
         let history = body["input"].as_array();
         let calls = history.map_or(0, |items| {
@@ -316,6 +421,32 @@ impl CodexChatStream {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn codex_cli_stateless_namespace_and_client_hints() {
+        let body = json!({"model":"alias","input":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"fixture"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}],
+            "store":false,"stream":true,"reasoning":{},"include":["reasoning.encrypted_content"],
+            "prompt_cache_key":"fixture","client_metadata":{"session_id":"fixture"},
+            "tool_choice":"auto","parallel_tool_calls":true,
+            "tools":[{"type":"namespace","name":"fixture","description":"test","tools":[{"type":"function","name":"read","parameters":{"type":"object"},"strict":false}]}]});
+        let (chat, _) = CodexChatBridge::prepare(&body, "gemini-2.5-flash").unwrap();
+        assert_eq!(chat["tools"][0]["function"]["name"], "fixture__read");
+        assert!(chat.get("client_metadata").is_none());
+        assert!(chat.get("prompt_cache_key").is_none());
+        assert!(chat.get("include").is_none());
+        let mut bad = body.clone();
+        bad["include"] = json!(["unknown"]);
+        assert!(CodexChatBridge::prepare(&bad, "gemini-2.5-flash").is_err());
+        let mut bad = body.clone();
+        bad["reasoning"] = json!({"effort":"high"});
+        assert!(CodexChatBridge::prepare(&bad, "gemini-2.5-flash").is_err());
+        let mut bad = body;
+        bad["tools"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"web_search"}));
+        assert!(CodexChatBridge::prepare(&bad, "gemini-2.5-flash").is_err());
+    }
+
     #[test]
     fn relay_boundary_converts_basic_stateless_requests_and_rejects_unknowns() {
         let body = json!({"model":"alias","input":"hello","stream":true,"store":false,

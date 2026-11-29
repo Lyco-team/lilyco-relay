@@ -809,7 +809,7 @@ impl UpstreamRouter {
         payload: &serde_json::Value,
     ) -> Result<reqwest::Response, RelayError> {
         let (base_url,key,provider)=route;
-        let (path,body,bridge)=if provider=="openai_chat" {
+        let (path,body,bridge)=if matches!(provider,"openai_chat" | "gemini_openai") {
             let upstream_model=payload["model"].as_str()
                 .ok_or_else(||RelayError::InvalidInput("missing upstream model".into()))?;
             let (body,bridge)=relay_protocol::CodexChatBridge::prepare(payload,upstream_model)?;

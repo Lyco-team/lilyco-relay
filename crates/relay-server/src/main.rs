@@ -39,6 +39,24 @@ mod tests {
         let mock = Router::new().route(
             "/chat/completions",
             post(|axum::Json(request): axum::Json<serde_json::Value>| async move {
+                if request["messages"].as_array().is_some_and(|m|m.iter().any(|v|v["role"]=="user" && v["content"].to_string().contains("codex-cli-local-smoke"))) {
+                    assert_eq!(request["model"],"gemini-2.5-flash");
+                    assert!(request.get("client_metadata").is_none());
+                    assert!(request["tools"].as_array().is_some_and(|t|!t.is_empty()));
+                    let frames=[serde_json::json!({"id":"chatcmpl-fixture-cli","model":"gemini-2.5-flash","choices":[{"index":0,"delta":{"role":"assistant","content":"LOCAL_RELAY_OK"},"finish_reason":"stop"}]}),
+                        serde_json::json!({"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":4}})];
+                    let body=frames.iter().map(|v|format!("data: {v}\n\n")).collect::<String>()+"data: [DONE]\n\n";
+                    return ([("content-type","text/event-stream")],body).into_response();
+                }
+                if request["messages"].as_array().is_some_and(|m|m.iter().any(|v|v["content"]=="codex-gemini-fixture")) {
+                    assert_eq!(request["model"],"gemini-2.5-flash");
+                    assert_eq!(request["tools"][0]["function"]["name"],"fixture__read");
+                    assert!(request.get("include").is_none());
+                    let frames=[serde_json::json!({"id":"fixture","model":"gemini-2.5-flash","choices":[{"index":0,"delta":{"content":"OK"},"finish_reason":"stop"}]}),
+                        serde_json::json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":8}})];
+                    let body=frames.iter().map(|v|format!("data: {v}\n\n")).collect::<String>()+"data: [DONE]\n\n";
+                    return ([("content-type","text/event-stream")],body).into_response();
+                }
                 if request["stream"] == true {
                     assert_eq!(request["reasoning_effort"], "high");
                     assert_eq!(request["stream_options"]["include_usage"], true);
@@ -151,7 +169,7 @@ mod tests {
     }
 
     async fn spawn_test_relay() -> (SocketAddr, RelayLedger, String) {
-        spawn_test_relay_with_provider("gemini_openai","gemini-2.5-flash").await
+        spawn_test_relay_with_provider("openai_compat","gemini-2.5-flash").await
     }
 
     async fn spawn_test_relay_with_provider(provider:&str,upstream_model:&str) -> (SocketAddr,RelayLedger,String) {
@@ -429,6 +447,63 @@ mod tests {
         assert_eq!(stats.total_requests,1);
         assert_eq!(stats.total_prompt_tokens,12);
         assert_eq!(stats.total_completion_tokens,8);
+    }
+
+    // Optional real CLI smoke test. Isolated fake upstream and ephemeral test account.
+    // Never reads the user's Codex or CC Switch login/configuration.
+    #[tokio::test]
+    #[ignore = "requires a locally installed Codex CLI"]
+    async fn codex_cli_real_client_local_smoke() {
+        let (addr,ledger,key)=spawn_test_relay_with_provider("gemini_openai","gemini-2.5-flash").await;
+        let root=std::env::temp_dir().join(format!("relay-codex-smoke-{}",std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let home=root.join("codex");
+        std::fs::create_dir(&home).unwrap();
+        let config=format!(r#"
+model = "gemini-2.5-flash"
+model_provider = "relay_fixture"
+web_search = "disabled"
+model_supports_reasoning_summaries = false
+model_reasoning_summary = "none"
+[model_providers.relay_fixture]
+name = "Local Relay test fixture"
+base_url = "http://{addr}/v1"
+wire_api = "responses"
+env_key = "RELAY_FIXTURE_KEY"
+request_max_retries = 0
+stream_max_retries = 0
+"#);
+        std::fs::write(home.join("config.toml"),config).unwrap();
+        let mut cmd=tokio::process::Command::new("codex");
+        cmd.current_dir(&root).env_clear()
+            .env("PATH",std::env::var_os("PATH").unwrap())
+            .env("HOME",&root).env("CODEX_HOME",&home)
+            .env("RELAY_FIXTURE_KEY",key).env("LANG","C.UTF-8")
+            .env("NO_PROXY","127.0.0.1,localhost")
+            .kill_on_drop(true)
+            .args(["exec","--skip-git-repo-check","--ephemeral","--sandbox","read-only","--color","never","codex-cli-local-smoke: reply with LOCAL_RELAY_OK"]);
+        let result=tokio::time::timeout(std::time::Duration::from_secs(40),cmd.output()).await;
+        std::fs::remove_dir_all(&root).unwrap();
+        let output=result.expect("CLI timeout").expect("CLI execution");
+        assert!(output.status.success(),"CLI failed: {}",String::from_utf8_lossy(&output.stderr));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("LOCAL_RELAY_OK"));
+        assert_eq!(ledger.dashboard_stats().await.unwrap().total_requests,1);
+    }
+
+    #[tokio::test]
+    async fn gemini_openai_responses_uses_chat_converter() {
+        let (addr,ledger,key)=spawn_test_relay_with_provider("gemini_openai","gemini-2.5-flash").await;
+        let res=reqwest::Client::new().post(format!("http://{addr}/v1/responses")).bearer_auth(&key)
+            .json(&serde_json::json!({"model":"gemini-2.5-flash","input":"codex-gemini-fixture","stream":true,
+                "store":false,"reasoning":{},"include":["reasoning.encrypted_content"],"prompt_cache_key":"fixture",
+                "client_metadata":{"session_id":"fixture"},"tools":[{"type":"namespace","name":"fixture",
+                "tools":[{"type":"function","name":"read","parameters":{"type":"object"},"strict":false}]}]}))
+            .send().await.unwrap();
+        let status=res.status();
+        let text=res.text().await.unwrap();
+        assert_eq!(status,200,"{text}");
+        assert!(text.contains("event: response.completed"),"{text}");
+        assert_eq!(ledger.dashboard_stats().await.unwrap().total_requests,1);
     }
 
     #[tokio::test]
