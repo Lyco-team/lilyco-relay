@@ -219,13 +219,16 @@ impl RelayLedger {
             )));
         }
         if hold_credits > 0 {
-            self.conn
+            let affected = self.conn
                 .execute(
                     "UPDATE relay_users SET paid_credits = paid_credits - ?1 WHERE username = ?2 AND paid_credits >= ?1",
                     (hold_credits as i64, key.username.as_str()),
                 )
                 .await
                 .map_err(map_db)?;
+            if affected != 1 {
+                return Err(RelayError::InsufficientPaid("wallet balance changed before reservation".into()));
+            }
         }
         Ok(HoldReceipt {
             hold_id,
@@ -243,51 +246,42 @@ impl RelayLedger {
         usage: TokenUsage,
         actual_credits: u64,
     ) -> Result<(), RelayError> {
+        // A dedicated connection prevents unrelated queries on the shared ledger
+        // connection from becoming part of this transaction.
+        let mut conn = self._db.connect().map_err(map_db)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(map_db)?;
+        let tx = conn.transaction_with_behavior(turso::transaction::TransactionBehavior::Immediate)
+            .await.map_err(map_db)?;
+        let inserted = tx.execute(
+            "INSERT INTO relay_usage_logs (id, username, key_id, model, prompt_tokens, completion_tokens, credits_charged, status, created_unix)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'settled', ?8) ON CONFLICT(id) DO NOTHING",
+            (hold.hold_id.as_str(), hold.username.as_str(), hold.key_id.as_str(), model,
+             usage.prompt_tokens as i64, usage.completion_tokens as i64, actual_credits as i64, now_unix()),
+        ).await.map_err(map_db)?;
+        if inserted == 0 {
+            tx.commit().await.map_err(map_db)?;
+            return Ok(());
+        }
         if actual_credits < hold.held_credits {
             let refund = hold.held_credits - actual_credits;
-            self.conn
-                .execute(
-                    "UPDATE relay_users SET paid_credits = paid_credits + ?1 WHERE username = ?2",
-                    (refund as i64, hold.username.as_str()),
-                )
-                .await
-                .map_err(map_db)?;
+            tx.execute(
+                "UPDATE relay_users SET paid_credits = paid_credits + ?1 WHERE username = ?2",
+                (refund as i64, hold.username.as_str()),
+            ).await.map_err(map_db)?;
         } else if actual_credits > hold.held_credits {
             let extra = actual_credits - hold.held_credits;
-            self.conn
-                .execute(
-                    "UPDATE relay_users SET paid_credits = MAX(0, paid_credits - ?1) WHERE username = ?2",
-                    (extra as i64, hold.username.as_str()),
-                )
-                .await
-                .map_err(map_db)?;
+            tx.execute(
+                "UPDATE relay_users SET paid_credits = MAX(0, paid_credits - ?1) WHERE username = ?2",
+                (extra as i64, hold.username.as_str()),
+            ).await.map_err(map_db)?;
         }
         if actual_credits > 0 {
-            self.conn
-                .execute(
-                    "UPDATE relay_keys SET used_credits = used_credits + ?1 WHERE id = ?2",
-                    (actual_credits as i64, hold.key_id.as_str()),
-                )
-                .await
-                .map_err(map_db)?;
+            tx.execute(
+                "UPDATE relay_keys SET used_credits = used_credits + ?1 WHERE id = ?2",
+                (actual_credits as i64, hold.key_id.as_str()),
+            ).await.map_err(map_db)?;
         }
-        self.conn
-            .execute(
-                "INSERT INTO relay_usage_logs (id, username, key_id, model, prompt_tokens, completion_tokens, credits_charged, status, created_unix)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'settled', ?8)",
-                (
-                    hold.hold_id.as_str(),
-                    hold.username.as_str(),
-                    hold.key_id.as_str(),
-                    model,
-                    usage.prompt_tokens as i64,
-                    usage.completion_tokens as i64,
-                    actual_credits as i64,
-                    now_unix(),
-                ),
-            )
-            .await
-            .map_err(map_db)?;
+        tx.commit().await.map_err(map_db)?;
         Ok(())
     }
 

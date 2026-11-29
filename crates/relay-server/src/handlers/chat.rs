@@ -1,19 +1,16 @@
-use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
 
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, HeaderValue, header};
-use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use eventsource_stream::Eventsource;
-use futures_util::StreamExt;
 use relay_core::{
     ChatReq, ClientIp, EmbeddingReq, ImageGenReq, PricingRate, RelayError,
-    RerankReq, TokenUsage, UserRolePolicy,
+    RerankReq, TokenUsage,
 };
-use relay_engine::{HoldReceipt, UpstreamReply};
+use relay_engine::UpstreamReply;
+use super::stream::{BillingGuard, StreamBilling, StreamMode, stream_response};
 use relay_protocol::AnthropicMsgReq;
 use serde::Deserialize;
 use serde_json::json;
@@ -126,19 +123,12 @@ where
     }
 }
 
-struct StreamBilling {
-    hold: HoldReceipt,
-    model_id: String,
-    rate: PricingRate,
-    policy: UserRolePolicy,
-}
-
 async fn open_chat_stream_pipeline(
     st: &AppState,
     ip: &ClientIp,
     headers: &HeaderMap,
     req: &ChatReq,
-) -> Result<(reqwest::Response, StreamBilling, u64), RelayError> {
+) -> Result<(reqwest::Response, BillingGuard), RelayError> {
     st.risk.check_ip(ip)?;
     req.validate()?;
     let raw_key = AppState::extract_bearer(headers).ok_or_else(|| {
@@ -174,39 +164,22 @@ async fn open_chat_stream_pipeline(
         completion_tokens: est_out,
     }));
     st.risk.check_key_spend(&key_rec.id, est_hold)?;
-    let hold = st.ledger.pre_hold_paid(&key_rec, est_hold).await?;
+    let ledger = st.ledger.clone();
+    let model_id = model.id.clone();
+    // The reservation task owns its guard even if the HTTP handler is cancelled
+    // while waiting for a pre-hold or an upstream response.
+    let mut guard = tokio::spawn(async move {
+        let hold = ledger.pre_hold_paid(&key_rec, est_hold).await?;
+        Ok::<_, RelayError>(BillingGuard::new(ledger, StreamBilling { hold, model_id, rate, policy }, prompt_est))
+    }).await.map_err(|_| RelayError::Storage("stream reservation task failed".into()))??;
     let pool = st.ledger.find_live_channels_with_owner(&model.id, &model.channel_id).await.unwrap_or_default();
     match st.router.open_chat_stream_with_pool(&model, req, &pool).await {
-        Ok(resp) => Ok((
-            resp,
-            StreamBilling { hold, model_id: model.id.clone(), rate, policy },
-            prompt_est,
-        )),
+        Ok(resp) => Ok((resp, guard)),
         Err(e) => {
-            let _ = st.ledger.refund_hold(&hold, &model.id).await;
+            guard.settle().await?;
             Err(e)
         }
     }
-}
-
-/// Estimate streamed text and tool argument bytes when the provider omits usage.
-fn stream_output_chars(value: &serde_json::Value) -> u64 {
-    let Some(choices) = value.get("choices").and_then(|v| v.as_array()) else {
-        return 0;
-    };
-    choices.iter().map(|choice| {
-        let delta = &choice["delta"];
-        let text = ["content", "reasoning_content"].iter().map(|key|
-            delta[key].as_str().map_or(0, str::len)
-        ).sum::<usize>();
-        let tool = delta["tool_calls"].as_array().map_or(0, |calls| {
-            calls.iter().map(|call| {
-                call["function"]["name"].as_str().map_or(0, str::len)
-                    + call["function"]["arguments"].as_str().map_or(0, str::len)
-            }).sum::<usize>()
-        });
-        (text + tool) as u64
-    }).sum()
 }
 
 pub async fn api_openai_chat(
@@ -220,67 +193,12 @@ pub async fn api_openai_chat(
         Err(e) => return st.err_response(&headers, e),
     };
     if req.stream {
-        let (upstream_resp, billing, prompt_est) =
-            match open_chat_stream_pipeline(&st, &ip, &headers, &req).await {
-                Ok(v) => v,
-                Err(e) => return st.err_response(&headers, e),
-            };
-        let ledger = st.ledger.clone();
-        let expose_usage = req.stream_options.as_ref().is_none_or(|options| options.include_usage);
-        let stream = async_stream::stream! {
-            let mut es = upstream_resp.bytes_stream().eventsource();
-            let mut final_usage: Option<TokenUsage> = None;
-            let mut est_chars: u64 = 0;
-            let mut saw_done = false;
-            while let Some(item) = es.next().await {
-                let Ok(ev) = item else { break; };
-                let data = ev.data;
-                if data.trim() == "[DONE]" {
-                    saw_done = true;
-                    break;
-                }
-                let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&data) else { break; };
-                if value.get("error").is_some() {
-                    break;
-                }
-                if let Some(u) = value.get("usage").filter(|u| u.is_object()) {
-                    let p = u.get("prompt_tokens").and_then(|x| x.as_u64()).unwrap_or(prompt_est);
-                    let c = u.get("completion_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
-                    final_usage = Some(TokenUsage { prompt_tokens: p, completion_tokens: c });
-                }
-                est_chars = est_chars.saturating_add(stream_output_chars(&value));
-                if !expose_usage {
-                    let usage_only = value.get("usage").is_some_and(|u| u.is_object())
-                        && value.get("choices").and_then(|v| v.as_array()).is_some_and(|c| c.is_empty());
-                    if usage_only {
-                        continue;
-                    }
-                    if let Some(object) = value.as_object_mut() {
-                        object.remove("usage");
-                    }
-                }
-                yield Ok::<Event, Infallible>(Event::default().data(value.to_string()));
-            }
-            let usage = final_usage.unwrap_or(TokenUsage {
-                prompt_tokens: prompt_est,
-                completion_tokens: (est_chars / 3).max(1),
-            });
-            let actual = billing.policy.apply_discount(billing.rate.calculate_credits(usage));
-            let settlement = ledger.settle_hold(&billing.hold, &billing.model_id, usage, actual).await;
-            // Only advertise successful completion once the upstream terminator and settlement are confirmed.
-            if saw_done && settlement.is_ok() {
-                yield Ok::<Event, Infallible>(Event::default().data("[DONE]"));
-            } else {
-                let message = if settlement.is_err() { "stream billing settlement failed" } else { "upstream stream ended before completion" };
-                yield Ok::<Event, Infallible>(Event::default().data(json!({
-                    "error":{"type":"server_error","message":message}
-                }).to_string()));
-            }
+        let (upstream, guard) = match open_chat_stream_pipeline(&st, &ip, &headers, &req).await {
+            Ok(value) => value,
+            Err(e) => return st.err_response(&headers, e),
         };
-        let mut resp = Sse::new(stream).keep_alive(KeepAlive::default()).into_response();
-        resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        resp.headers_mut().insert("x-accel-buffering", HeaderValue::from_static("no"));
-        return resp;
+        let expose_usage = req.stream_options.as_ref().is_none_or(|options| options.include_usage);
+        return stream_response(upstream, guard, StreamMode::OpenAi { expose_usage });
     }
     let reply = match execute_chat_pipeline(&st, (&ip, &headers), &req, |reply| async { Ok(reply) }).await {
         Ok(r) => r,
@@ -338,6 +256,13 @@ pub async fn api_anthropic_messages(
         Ok(c) => c,
         Err(e) => return st.err_response(&headers, e),
     };
+    if chat_req.stream {
+        let (upstream, guard) = match open_chat_stream_pipeline(&st, &ip, &headers, &chat_req).await {
+            Ok(value) => value,
+            Err(e) => return st.err_response(&headers, e),
+        };
+        return stream_response(upstream, guard, StreamMode::Anthropic);
+    }
     let reply = match execute_chat_pipeline(&st, (&ip, &headers), &chat_req, |reply| async { Ok(reply) }).await {
         Ok(r) => r,
         Err(e) => return st.err_response(&headers, e),
@@ -523,12 +448,44 @@ pub async fn api_openai_responses(
         allow_free: model.allow_free,
     };
     let est_tokens = (body.to_string().len() / 4).max(128) as u64;
+    let max_output = match body.get("max_output_tokens") {
+        Some(v) => match v.as_u64().filter(|n| (1..=1_000_000).contains(n)) {
+            Some(n) => n,
+            None => return st.err_response(&headers,RelayError::InvalidInput("max_output_tokens must be 1..1000000".into())),
+        },
+        None => 512,
+    };
     let est_hold = policy.apply_discount(rate.calculate_credits(TokenUsage {
         prompt_tokens: est_tokens,
-        completion_tokens: 512,
+        completion_tokens: max_output,
     }));
     if let Err(e) = st.risk.check_key_spend(&verified.record.id, est_hold) {
         return st.err_response(&headers, e);
+    }
+    if body.get("stream").is_some_and(|v| !v.is_boolean()) {
+        return st.err_response(&headers, RelayError::InvalidInput("stream must be boolean".into()));
+    }
+    if body["stream"] == true {
+        let ledger = st.ledger.clone();
+        let model_id = model.id.clone();
+        let key_rec = verified.record;
+        let guard = tokio::spawn(async move {
+            let hold = ledger.pre_hold_paid(&key_rec, est_hold).await?;
+            Ok::<_, RelayError>(BillingGuard::new(ledger, StreamBilling { hold, model_id, rate, policy }, est_tokens))
+        }).await;
+        let mut guard = match guard {
+            Ok(Ok(g)) => g,
+            Ok(Err(e)) => return st.err_response(&headers,e),
+            Err(_) => return st.err_response(&headers,RelayError::Storage("stream reservation failed".into())),
+        };
+        let pool = st.ledger.find_live_channels_with_owner(&model.id, &model.channel_id).await.unwrap_or_default();
+        return match st.router.open_responses_stream(&model,&body,&pool).await {
+            Ok(resp) => super::stream::responses_stream(resp,guard),
+            Err(e) => {
+                if let Err(settle) = guard.settle().await { return st.err_response(&headers,settle); }
+                st.err_response(&headers,e)
+            }
+        };
     }
     let hold = match st.ledger.pre_hold_paid(&verified.record, est_hold).await {
         Ok(h) => h,
@@ -537,11 +494,13 @@ pub async fn api_openai_responses(
     let pool = st.ledger.find_live_channels_with_owner(&model.id, &model.channel_id).await.unwrap_or_default();
     match st.router.forward_json_endpoint_with_pool(&model, "responses", &body, &pool).await {
         Ok(val) => {
-            let p = val.pointer("/usage/input_tokens").and_then(|x| x.as_u64()).unwrap_or(est_tokens);
-            let c = val.pointer("/usage/output_tokens").and_then(|x| x.as_u64()).unwrap_or(128);
-            let usage = TokenUsage { prompt_tokens: p, completion_tokens: c };
+            let usage = relay_protocol::cc_switch::parse_usage(&val)
+                .map(|u| u.billing_usage())
+                .unwrap_or(TokenUsage { prompt_tokens: est_tokens, completion_tokens: 128 });
             let actual = policy.apply_discount(rate.calculate_credits(usage));
-            let _ = st.ledger.settle_hold(&hold, &model.id, usage, actual).await;
+            if let Err(e) = st.ledger.settle_hold(&hold, &model.id, usage, actual).await {
+                return st.err_response(&headers,e);
+            }
             Json(val).into_response()
         }
         Err(e) => {
@@ -634,9 +593,9 @@ pub async fn api_gemini_v1beta(
     let pool = st.ledger.find_live_channels_with_owner(&model.id, &model.channel_id).await.unwrap_or_default();
     match st.router.call_gemini_v1beta_with_pool(&model, action, &body, &pool).await {
         Ok(val) => {
-            let p = val.pointer("/usageMetadata/promptTokenCount").and_then(|x| x.as_u64()).unwrap_or(est_tokens);
-            let c = val.pointer("/usageMetadata/candidatesTokenCount").and_then(|x| x.as_u64()).unwrap_or(128);
-            let usage = TokenUsage { prompt_tokens: p, completion_tokens: c };
+            let usage = relay_protocol::cc_switch::parse_usage(&val)
+                .map(|u| u.billing_usage())
+                .unwrap_or(TokenUsage { prompt_tokens: est_tokens, completion_tokens: 128 });
             let raw_actual = if model.billing_mode == relay_core::BillingMode::Token {
                 rate.calculate_credits(usage)
             } else {

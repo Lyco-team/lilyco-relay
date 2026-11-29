@@ -1,3 +1,4 @@
+import { fmtInt } from "../ccSwitchUsageFormat";
 import { useEffect, useState } from "react";
 import { Coins, ExternalLink, Gift, History, RefreshCw, Sparkles, Users } from "lucide-react";
 import {
@@ -114,7 +115,7 @@ export function WalletLogsPanel({ mode, jwt, adminKey, me, onRefresh, onOpenAuth
                 <tr key={i}>
                   <td className="mono">{new Date(l.created_at * 1000).toLocaleString()}</td>
                   <td className="mono" style={{ fontWeight: 600 }}>{l.model}</td>
-                  <td>{l.tokens.toLocaleString()}</td>
+                  <td>{fmtInt(l.tokens)}</td>
                   <td>
                     <span className="pill pill-user">-{l.credits} 积分</span>
                   </td>

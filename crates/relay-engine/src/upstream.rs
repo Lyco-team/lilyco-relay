@@ -59,16 +59,9 @@ struct OpenAiChoice {
 }
 
 #[derive(Deserialize)]
-struct OpenAiUsage {
-    prompt_tokens: Option<u64>,
-    completion_tokens: Option<u64>,
-}
-
-#[derive(Deserialize)]
 struct OpenAiResp {
     id: Option<String>,
     choices: Option<Vec<OpenAiChoice>>,
-    usage: Option<OpenAiUsage>,
 }
 
 /// Lock-free runtime state maps (4 fields, Rule of 4).
@@ -603,10 +596,12 @@ impl UpstreamRouter {
                 status.as_u16()
             )));
         }
-        let parsed: OpenAiResp = resp
-            .json()
-            .await
+        let raw: serde_json::Value = resp.json().await
             .map_err(|_| RelayError::UpstreamFailed("invalid upstream json".into()))?;
+        let normalized = relay_protocol::cc_switch::unwrap_chat_completion_envelope(raw);
+        let reported_usage = relay_protocol::cc_switch::parse_usage(&normalized);
+        let parsed: OpenAiResp = serde_json::from_value(normalized)
+            .map_err(|_| RelayError::UpstreamFailed("invalid upstream chat response".into()))?;
         let choice = parsed.choices.and_then(|mut choices| choices.pop());
         let text = choice
             .as_ref()
@@ -625,15 +620,12 @@ impl UpstreamRouter {
         }
         let completion_chars = text.len()
             + tool_calls.iter().map(|call| call.function.arguments.len()).sum::<usize>();
-        let usage = parsed.usage.map_or_else(
+        let usage = reported_usage.map_or_else(
             || TokenUsage {
                 prompt_tokens: req.estimate_prompt_tokens(),
                 completion_tokens: (completion_chars / 3).max(1) as u64,
             },
-            |u| TokenUsage {
-                prompt_tokens: u.prompt_tokens.unwrap_or_else(|| req.estimate_prompt_tokens()),
-                completion_tokens: u.completion_tokens.unwrap_or_else(|| (completion_chars / 3).max(1) as u64),
-            },
+            |u| u.billing_usage(),
         );
         Ok(UpstreamReply {
             id: parsed.id.unwrap_or_else(|| format!("chatcmpl-l42-{}", now_unix())),
@@ -769,6 +761,55 @@ impl UpstreamRouter {
             }
         }
         Err(last_err.unwrap_or_else(|| RelayError::UpstreamFailed("no live upstream channel".into())))
+    }
+
+    /// Native Responses streaming. Do not retry a potentially accepted request.
+    pub async fn open_responses_stream(
+        &self,
+        model: &ModelConfig,
+        body: &serde_json::Value,
+        pool: &[LiveChannel],
+    ) -> Result<reqwest::Response, RelayError> {
+        if pool.is_empty() {
+            let ch = self.catalog.find_channel(&model.channel_id)
+                .ok_or_else(|| RelayError::ModelNotFound("Responses channel not configured".into()))?;
+            if self.is_cooled(&ch.id) || !ch.enabled {
+                return Err(RelayError::UpstreamFailed("Responses channel unavailable".into()));
+            }
+            let key = std::env::var(&ch.api_key_env).ok().filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| RelayError::UpstreamFailed("Responses channel credential unavailable".into()))?;
+            let mut payload = body.clone();
+            payload["model"] = serde_json::json!(Self::resolve_upstream_model(ch,model));
+            return self.send_responses_stream(&ch.base_url,&key,&payload).await;
+        }
+        for ch in pool {
+            if self.is_cooled(&ch.id) || !self.try_consume_channel_quota(ch) { continue; }
+            let effective = apply_channel_mapping(ch, model);
+            let mut payload = body.clone();
+            payload["model"] = serde_json::json!(effective.upstream_model);
+            return self.send_responses_stream(&ch.base_url,ch.api_key.expose_secret(),&payload).await;
+        }
+        Err(RelayError::UpstreamFailed("no live Responses channel".into()))
+    }
+
+    async fn send_responses_stream(
+        &self,
+        base_url: &str,
+        key: &str,
+        payload: &serde_json::Value,
+    ) -> Result<reqwest::Response, RelayError> {
+        let url = format!("{}/responses", base_url.trim_end_matches('/'));
+        let response = self.client.post(url).bearer_auth(key)
+            .json(payload).send().await
+            .map_err(|_| RelayError::UpstreamFailed("responses stream connection failed".into()))?;
+        if !response.status().is_success() {
+            return Err(RelayError::UpstreamFailed(format!("responses upstream HTTP {}",response.status().as_u16())));
+        }
+        if !response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("text/event-stream")) {
+            return Err(RelayError::UpstreamFailed("responses upstream did not return SSE".into()));
+        }
+        Ok(response)
     }
 
     /// Dispatch native Gemini TTS (`/v1/audio/speech`) across live Gemini channel pool.

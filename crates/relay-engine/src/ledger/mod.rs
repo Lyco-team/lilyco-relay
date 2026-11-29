@@ -292,6 +292,9 @@ mod tests {
         let usage = relay_core::TokenUsage { prompt_tokens: 12, completion_tokens: 8 };
         db.settle_hold(&first, "model", usage, 1).await.unwrap();
         db.settle_hold(&second, "model", usage, 1).await.unwrap();
+        // Replaying settlement or refund after settlement cannot mutate the wallet again.
+        db.settle_hold(&first, "model", usage, 1).await.unwrap();
+        db.refund_hold(&second, "model").await.unwrap();
         assert_eq!(db.get_wallet("alice").await.unwrap().paid_credits, 98);
         let stats = db.dashboard_stats().await.unwrap();
         assert_eq!(stats.total_requests, 2);

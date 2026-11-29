@@ -5,3 +5,8 @@
 mod anthropic;
 
 pub use anthropic::AnthropicMsgReq;
+
+mod anthropic_stream;
+pub use anthropic_stream::{AnthropicEvent, AnthropicStream};
+
+pub mod cc_switch;

@@ -153,3 +153,12 @@ P0 = 当前 Claude Code 兼容性；P1 = 后续多厂商/Responses 扩展；P2/P
 6. 格式检查若存在基线差异，不得将全仓库格式化噪音混入功能提交；记录原有差异，只格式化本次修改文件，并单独安排格式整理。
 7. 每个原子修复及时提交；commit body 或 `docs/changes/` 记录 Goal、Design & Why、测试证据和回滚方式。
 8. 在 dev 环境真实验证后再考虑生产部署；未经授权不要上线、充值或更换凭据。
+
+
+## CC Switch 优先复用（2026-11-29，用户明确指定）
+
+- 官方仓库 https://github.com/farion1231/cc-switch；参考源码 ~/code/lilyco-relay-references/cc-switch；固定审核版本 e716d8d831e4abe776574b09ad1fe927aa62c2d3。
+- 协议转换优先查阅 src-tauri/src/proxy/providers/transform*.rs、streaming*.rs 和测试；用量优先查阅 proxy/usage/parser.rs、handler_config.rs；Web 优先查阅 src/components/usage、providers、proxy 及纯 React/TS 组件。
+- CC Switch 为 MIT Tauri 桌面应用，不作为整个运行时依赖；按模块复用并保留 third_party/cc-switch/LICENSE 和源版本记录。不要引入其单用户数据库、OAuth 凭据、Tauri IPC 或桌面系统权限至多租户 Relay。
+- 现有 Relay 鉴权、严格 DTO、风险和账本作为独立安全边界；缓存用量只在明确费率后纳入差异计价，不重复扣除或重复计费；未经验证的用量不得视为零。
+- UI 复用保持现有 Lilyco 品牌及模型广场设计；图表和数据绑定使用真实后端 API，禁止将桌面数据库作为服务端数据源。

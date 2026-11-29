@@ -2127,6 +2127,7 @@ dependencies = [
  "dashmap",
  "futures-util",
  "relay-core",
+ "relay-protocol",
  "reqwest",
  "ring",
  "sea-query",

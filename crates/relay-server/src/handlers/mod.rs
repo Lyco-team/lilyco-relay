@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod chat;
 pub mod media;
+mod stream;
 
 pub use admin::*;
 pub use chat::*;
