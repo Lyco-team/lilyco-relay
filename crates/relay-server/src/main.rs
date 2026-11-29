@@ -108,6 +108,21 @@ mod tests {
                     "usage":{"input_tokens":12,"output_tokens":8},"output":[]
                 })).into_response();
             }
+            if request["input"] == "late-tools" {
+                let added = serde_json::json!({"type":"function_call","id":"fc_1","name":"read_file","call_id":"call_1","arguments":""});
+                let empty = serde_json::json!({"type":"function_call","id":"fc_1","name":"","call_id":"","arguments":""});
+                let args = r#"{"path":"fixture.txt"}"#;
+                let frames = [
+                    serde_json::json!({"type":"response.created","sequence_number":0,"response":{"id":"resp_late","status":"in_progress"}}),
+                    serde_json::json!({"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":added}),
+                    serde_json::json!({"type":"response.function_call_arguments.done","sequence_number":2,"output_index":0,"item_id":"fc_1","name":"","arguments":""}),
+                    serde_json::json!({"type":"response.output_item.done","sequence_number":3,"output_index":0,"item":empty}),
+                    serde_json::json!({"type":"response.function_call_arguments.delta","sequence_number":4,"output_index":0,"item_id":"fc_1","delta":args}),
+                    serde_json::json!({"type":"response.completed","sequence_number":5,"response":{"id":"resp_late","status":"completed","output":[{"type":"function_call","id":"fc_1","name":"","call_id":"","arguments":args}],"usage":{"input_tokens":12,"output_tokens":8,"cost":0.01}}})
+                ];
+                let body = frames.iter().map(|v|format!("event: {}\ndata: {v}\n\n",v["type"].as_str().unwrap())).collect::<String>();
+                return ([("content-type","text/event-stream")],body).into_response();
+            }
             let start = serde_json::json!({"type":"response.created","sequence_number":0,"response":{"id":"resp_mock","status":"in_progress"}});
             let delta = serde_json::json!({"type":"response.output_text.delta","sequence_number":1,"item_id":"msg_mock","output_index":0,"content_index":0,"delta":"Hello"});
             let start = format!("event: response.created\ndata: {start}\n\n");
@@ -380,6 +395,36 @@ mod tests {
         assert_eq!(stats.total_requests,1);
         assert_eq!(stats.total_credits_charged,1);
         assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,99);
+    }
+
+    #[tokio::test]
+    async fn native_responses_repairs_late_tool_arguments_and_identity() {
+        let (addr, ledger, api_key) = spawn_test_relay().await;
+        let response = reqwest::Client::new().post(format!("http://{addr}/v1/responses"))
+            .bearer_auth(&api_key)
+            .json(&serde_json::json!({"model":"gemini-2.5-flash","input":"late-tools","stream":true}))
+            .send().await.unwrap();
+        assert_eq!(response.status(),200);
+        let body = response.text().await.unwrap();
+        let frames = body.lines().filter_map(|s|s.strip_prefix("data: "))
+            .map(|s|serde_json::from_str::<serde_json::Value>(s).unwrap()).collect::<Vec<_>>();
+        assert_eq!(frames.len(),6);
+        assert_eq!(frames[2]["type"],"response.function_call_arguments.delta");
+        assert_eq!(frames[3]["arguments"],r#"{"path":"fixture.txt"}"#);
+        assert_eq!(frames[3]["name"],"read_file");
+        assert_eq!(frames[4]["item"]["name"],"read_file");
+        assert_eq!(frames[4]["item"]["call_id"],"call_1");
+        assert_eq!(frames[4]["item"]["arguments"],r#"{"path":"fixture.txt"}"#);
+        assert_eq!(frames[5]["response"]["output"][0]["call_id"],"call_1");
+        assert!(frames[5]["response"]["usage"].get("cost").is_none());
+        for (i,frame) in frames.iter().enumerate() {
+            assert_eq!(frame["sequence_number"],i);
+        }
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,99);
+        let stats=ledger.dashboard_stats().await.unwrap();
+        assert_eq!(stats.total_requests,1);
+        assert_eq!(stats.total_prompt_tokens,12);
+        assert_eq!(stats.total_completion_tokens,8);
     }
 
     #[tokio::test]

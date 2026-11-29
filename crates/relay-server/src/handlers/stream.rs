@@ -122,9 +122,10 @@ pub(super) fn responses_stream(upstream: reqwest::Response, mut guard: BillingGu
     let stream = async_stream::stream! {
         let mut es = upstream.bytes_stream().eventsource();
         let mut terminal = false;
+        let mut repair = relay_protocol::ResponseToolRepair::default();
         while let Some(item) = es.next().await {
             let Ok(ev) = item else { break; };
-            let Ok(mut value) = serde_json::from_str::<Value>(&ev.data) else { break; };
+            let Ok(value) = serde_json::from_str::<Value>(&ev.data) else { break; };
             let Some(kind) = value["type"].as_str().map(str::to_owned) else { break; };
             if !kind.starts_with("response.") && kind != "error" { break; }
             if kind == "error" || kind == "response.failed" {
@@ -132,18 +133,23 @@ pub(super) fn responses_stream(upstream: reqwest::Response, mut guard: BillingGu
                 break;
             }
             guard.observe(&value);
-            strip_upstream_cost(&mut value);
-            if matches!(kind.as_str(), "response.completed" | "response.incomplete") {
-                terminal = true;
-                guard.set_outcome(if kind == "response.completed" { RequestOutcome::Success } else { RequestOutcome::Incomplete });
-                if guard.settle().await.is_ok() {
-                    yield Ok::<Event, Infallible>(Event::default().event(kind).data(value.to_string()));
-                } else {
-                    yield Ok::<Event, Infallible>(Event::default().event("error").data(json!({"type":"error","code":"server_error","message":"stream settlement failed"}).to_string()));
+            let Ok(events) = repair.push(value) else { break; };
+            for mut value in events {
+                let Some(kind) = value["type"].as_str().map(str::to_owned) else { break; };
+                strip_upstream_cost(&mut value);
+                if matches!(kind.as_str(), "response.completed" | "response.incomplete") {
+                    terminal = true;
+                    guard.set_outcome(if kind == "response.completed" { RequestOutcome::Success } else { RequestOutcome::Incomplete });
+                    if guard.settle().await.is_ok() {
+                        yield Ok::<Event, Infallible>(Event::default().event(kind).data(value.to_string()));
+                    } else {
+                        yield Ok::<Event, Infallible>(Event::default().event("error").data(json!({"type":"error","code":"server_error","message":"stream settlement failed"}).to_string()));
+                    }
+                    break;
                 }
-                break;
+                yield Ok::<Event, Infallible>(Event::default().event(kind).data(value.to_string()));
             }
-            yield Ok::<Event, Infallible>(Event::default().event(kind).data(value.to_string()));
+            if terminal { break; }
         }
         if !terminal {
             guard.set_outcome(RequestOutcome::Failed);

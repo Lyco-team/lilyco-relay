@@ -2142,6 +2142,7 @@ dependencies = [
 name = "relay-protocol"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "relay-core",
  "serde",
  "serde_json",

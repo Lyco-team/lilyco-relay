@@ -10,3 +10,6 @@ mod anthropic_stream;
 pub use anthropic_stream::{AnthropicEvent, AnthropicStream};
 
 pub mod cc_switch;
+
+mod cc_switch_late_arguments;
+pub use cc_switch_late_arguments::ResponseToolRepair;
