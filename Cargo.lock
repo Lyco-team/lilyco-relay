@@ -2142,10 +2142,17 @@ dependencies = [
 name = "relay-protocol"
 version = "0.1.0"
 dependencies = [
+ "async-stream",
+ "base64 0.22.1",
  "bytes",
+ "futures-util",
+ "log",
  "relay-core",
+ "ring",
  "serde",
  "serde_json",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

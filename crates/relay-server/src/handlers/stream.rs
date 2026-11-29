@@ -116,9 +116,94 @@ impl Drop for BillingGuard {
     }
 }
 
+/// Shared Responses non-streaming path, including raw upstream usage and cancellation.
+pub(super) async fn responses_json(upstream:reqwest::Response,mut guard:BillingGuard)->Result<Value,RelayError>{
+    guard.set_route(&upstream);
+    let bridge=upstream.extensions().get::<relay_protocol::CodexChatBridge>().cloned();
+    let raw:Value=match upstream.json().await {
+        Ok(value)=>value,
+        Err(_)=>{
+            guard.set_outcome(RequestOutcome::Failed);
+            guard.settle().await?;
+            return Err(RelayError::UpstreamFailed("invalid upstream responses JSON".into()));
+        }
+    };
+    guard.observe(&raw);
+    if guard.usage.upstream.is_none() {
+        let content=raw.get("output").or_else(||raw.get("choices"));
+        guard.usage.chars=content.map_or(0,|v|v.to_string().len() as u64);
+    }
+    let result=if raw.get("error").is_some() || raw["status"]=="failed" {
+        Err(RelayError::UpstreamFailed("upstream response failed".into()))
+    } else if let Some(bridge)=bridge {bridge.finish_json(raw)} else {Ok(raw)};
+    match result {
+        Ok(mut value)=>{
+            guard.set_outcome(if value["status"]=="incomplete" {RequestOutcome::Incomplete} else {RequestOutcome::Success});
+            guard.settle().await?;
+            strip_upstream_cost(&mut value);
+            Ok(value)
+        }
+        Err(e)=>{
+            guard.set_outcome(RequestOutcome::Failed);
+            guard.settle().await?;
+            Err(e)
+        }
+    }
+}
+
+/// Convert the raw Chat SSE through CC Switch's state machine. Billing always
+/// observes the raw upstream frames, never converted or synthesized usage.
+fn responses_chat_stream(upstream:reqwest::Response,mut guard:BillingGuard,bridge:relay_protocol::CodexChatBridge)->Response{
+    let stream=async_stream::stream!{
+        let mut es=upstream.bytes_stream().eventsource();
+        let mut converter=bridge.stream();
+        let mut terminal=false;
+        while let Some(item)=es.next().await {
+            let Ok(ev)=item else {break;};
+            let done=ev.data.trim()=="[DONE]";
+            let events=if done {converter.finish()} else {
+                let Ok(value)=serde_json::from_str::<Value>(&ev.data) else {break;};
+                if value.get("error").is_some(){break;}
+                guard.observe(&value);
+                converter.push(&value)
+            };
+            let Ok(events)=events else {break;};
+            for mut value in events {
+                let Some(kind)=value["type"].as_str().map(str::to_owned) else {break;};
+                strip_upstream_cost(&mut value);
+                if matches!(kind.as_str(),"response.completed"|"response.incomplete") {
+                    terminal=true;
+                    if guard.usage.upstream.is_none(){value["response"]["usage"]=Value::Null;}
+                    guard.set_outcome(if kind=="response.completed"{RequestOutcome::Success}else{RequestOutcome::Incomplete});
+                    if guard.settle().await.is_ok(){
+                        yield Ok::<Event,Infallible>(Event::default().event(kind).data(value.to_string()));
+                    } else {
+                        yield Ok::<Event,Infallible>(Event::default().event("error").data(json!({"type":"error","code":"server_error","message":"stream settlement failed"}).to_string()));
+                    }
+                    break;
+                }
+                yield Ok::<Event,Infallible>(Event::default().event(kind).data(value.to_string()));
+            }
+            if done||terminal {break;}
+        }
+        if !terminal {
+            guard.set_outcome(RequestOutcome::Failed);
+            let _=guard.settle().await;
+            yield Ok::<Event,Infallible>(Event::default().event("error").data(json!({"type":"error","code":"upstream_error","message":"Chat-to-Responses stream failed or truncated"}).to_string()));
+        }
+    };
+    let mut resp=Sse::new(stream).keep_alive(KeepAlive::default()).into_response();
+    resp.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("no-cache"));
+    resp.headers_mut().insert("x-accel-buffering",HeaderValue::from_static("no"));
+    resp
+}
+
 /// Native Responses uses typed event names and terminal response objects, not [DONE].
 pub(super) fn responses_stream(upstream: reqwest::Response, mut guard: BillingGuard) -> Response {
     guard.set_route(&upstream);
+    if let Some(bridge)=upstream.extensions().get::<relay_protocol::CodexChatBridge>().cloned() {
+        return responses_chat_stream(upstream,guard,bridge);
+    }
     let stream = async_stream::stream! {
         let mut es = upstream.bytes_stream().eventsource();
         let mut terminal = false;

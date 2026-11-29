@@ -1,4 +1,5 @@
 export const PROVIDER_TYPES = [
+  { value: "openai_chat", label: "Chat-only (CC Switch Responses 转换)" },
   { value: "openai_compat", label: "OpenAI 兼容 (openai_compat)" },
   { value: "gemini_openai", label: "Google AI Studio / Gemini (gemini_openai)" },
   { value: "vertex_ai", label: "Google Cloud Vertex AI OAuth2 (vertex_ai)" },

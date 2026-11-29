@@ -770,8 +770,8 @@ impl UpstreamRouter {
         Err(last_err.unwrap_or_else(|| RelayError::UpstreamFailed("no live upstream channel".into())))
     }
 
-    /// Native Responses streaming. Do not retry a potentially accepted request.
-    pub async fn open_responses_stream(
+    /// Responses native or explicit Chat-only channel. Do not retry potentially accepted requests.
+    pub async fn open_responses_request(
         &self,
         model: &ModelConfig,
         body: &serde_json::Value,
@@ -787,7 +787,7 @@ impl UpstreamRouter {
                 .ok_or_else(|| RelayError::UpstreamFailed("Responses channel credential unavailable".into()))?;
             let mut payload = body.clone();
             payload["model"] = serde_json::json!(Self::resolve_upstream_model(ch,model));
-            let mut response = self.send_responses_stream(&ch.base_url,&key,&payload).await?;
+            let mut response = self.send_responses_request((&ch.base_url,&key,&ch.provider),&payload).await?;
             response.extensions_mut().insert(RouteIdentity { provider: ch.provider.clone(), channel_id: ch.id.clone() });
             return Ok(response);
         }
@@ -796,30 +796,37 @@ impl UpstreamRouter {
             let effective = apply_channel_mapping(ch, model);
             let mut payload = body.clone();
             payload["model"] = serde_json::json!(effective.upstream_model);
-            let mut response = self.send_responses_stream(&ch.base_url,ch.api_key.expose_secret(),&payload).await?;
+            let mut response = self.send_responses_request((&ch.base_url,ch.api_key.expose_secret(),&ch.provider),&payload).await?;
             response.extensions_mut().insert(RouteIdentity { provider: ch.provider.clone(), channel_id: ch.id.clone() });
             return Ok(response);
         }
         Err(RelayError::UpstreamFailed("no live Responses channel".into()))
     }
 
-    async fn send_responses_stream(
+    async fn send_responses_request(
         &self,
-        base_url: &str,
-        key: &str,
+        route: (&str, &str, &str),
         payload: &serde_json::Value,
     ) -> Result<reqwest::Response, RelayError> {
-        let url = format!("{}/responses", base_url.trim_end_matches('/'));
-        let response = self.client.post(url).bearer_auth(key)
-            .json(payload).send().await
-            .map_err(|_| RelayError::UpstreamFailed("responses stream connection failed".into()))?;
+        let (base_url,key,provider)=route;
+        let (path,body,bridge)=if provider=="openai_chat" {
+            let upstream_model=payload["model"].as_str()
+                .ok_or_else(||RelayError::InvalidInput("missing upstream model".into()))?;
+            let (body,bridge)=relay_protocol::CodexChatBridge::prepare(payload,upstream_model)?;
+            ("chat/completions",body,Some(bridge))
+        } else {("responses",payload.clone(),None)};
+        let url = format!("{}/{}", base_url.trim_end_matches('/'),path);
+        let mut response = self.client.post(url).bearer_auth(key)
+            .json(&body).send().await
+            .map_err(|_| RelayError::UpstreamFailed("responses upstream connection failed".into()))?;
         if !response.status().is_success() {
             return Err(RelayError::UpstreamFailed(format!("responses upstream HTTP {}",response.status().as_u16())));
         }
-        if !response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
+        if payload["stream"]==true && !response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("text/event-stream")) {
             return Err(RelayError::UpstreamFailed("responses upstream did not return SSE".into()));
         }
+        if let Some(bridge)=bridge {response.extensions_mut().insert(bridge);}
         Ok(response)
     }
 

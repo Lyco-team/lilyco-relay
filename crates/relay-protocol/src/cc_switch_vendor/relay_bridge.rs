@@ -1,0 +1,353 @@
+//! Relay boundary for the pinned CC Switch conversion core.
+//! Accept only explicit stateless wire features; never relax ChatReq validation.
+use super::{
+    streaming_codex_chat::ChatToResponsesState,
+    transform_codex_chat::{
+        CodexToolContext, build_codex_tool_context_from_request,
+        chat_completion_to_response_with_context, responses_to_chat_completions_with_reasoning,
+    },
+};
+use relay_core::{ChatReq, RelayError};
+use serde_json::Value;
+
+fn invalid() -> RelayError {
+    RelayError::InvalidInput("unsupported or invalid Responses-to-Chat request field".into())
+}
+fn upstream() -> RelayError {
+    RelayError::UpstreamFailed("invalid Chat-to-Responses upstream event".into())
+}
+fn keys(value: &Value, allowed: &[&str]) -> Result<(), RelayError> {
+    if value
+        .as_object()
+        .is_some_and(|m| m.keys().all(|k| allowed.contains(&k.as_str())))
+    {
+        Ok(())
+    } else {
+        Err(invalid())
+    }
+}
+fn validate_input(input: &Value) -> Result<(), RelayError> {
+    if input.is_string() {
+        return Ok(());
+    }
+    let items = input.as_array().ok_or_else(invalid)?;
+    if items.len() > 256 {
+        return Err(invalid());
+    }
+    for item in items {
+        match item["type"].as_str().unwrap_or("message") {
+            "message" => {
+                keys(item, &["type", "role", "content", "id", "status"])?;
+                if !matches!(
+                    item["role"].as_str(),
+                    Some("user" | "assistant" | "system" | "developer")
+                ) {
+                    return Err(invalid());
+                }
+                if let Some(parts) = item["content"].as_array() {
+                    for part in parts {
+                        match part["type"].as_str() {
+                            Some("input_text" | "output_text") => {
+                                keys(part, &["type", "text", "annotations"])?;
+                                if !part["text"].is_string()
+                                    || part
+                                        .get("annotations")
+                                        .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
+                                {
+                                    return Err(invalid());
+                                }
+                            }
+                            Some("input_image") => {
+                                keys(part, &["type", "image_url", "detail"])?;
+                                if !part["image_url"].is_string() {
+                                    return Err(invalid());
+                                }
+                            }
+                            _ => return Err(invalid()),
+                        }
+                    }
+                } else if !item["content"].is_string() {
+                    return Err(invalid());
+                }
+            }
+            "function_call" => {
+                keys(
+                    item,
+                    &[
+                        "type",
+                        "id",
+                        "call_id",
+                        "name",
+                        "arguments",
+                        "namespace",
+                        "status",
+                    ],
+                )?;
+                if !item["call_id"].as_str().is_some_and(|s| !s.is_empty())
+                    || !item["name"].as_str().is_some_and(|s| !s.is_empty())
+                    || !item["arguments"]
+                        .as_str()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .is_some_and(|v| v.is_object())
+                {
+                    return Err(invalid());
+                }
+            }
+            "function_call_output" => {
+                keys(item, &["type", "id", "call_id", "output", "status"])?;
+                if !item["call_id"].as_str().is_some_and(|s| !s.is_empty())
+                    || !item["output"].is_string()
+                {
+                    return Err(invalid());
+                }
+            }
+            // Native opaque state, encrypted thinking, remote compaction and built-in tools
+            // require separate tenant-scoped review before enabling.
+            _ => return Err(invalid()),
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+pub struct CodexChatBridge {
+    context: CodexToolContext,
+}
+
+impl CodexChatBridge {
+    pub fn prepare(body: &Value, upstream_model: &str) -> Result<(Value, Self), RelayError> {
+        keys(
+            body,
+            &[
+                "model",
+                "input",
+                "instructions",
+                "tools",
+                "tool_choice",
+                "stream",
+                "max_output_tokens",
+                "parallel_tool_calls",
+                "temperature",
+                "top_p",
+                "reasoning",
+                "store",
+            ],
+        )?;
+        if body.get("store").is_some_and(|v| v != &Value::Bool(false))
+            || body.get("instructions").is_some_and(|v| !v.is_string())
+        {
+            return Err(invalid());
+        }
+        validate_input(&body["input"])?;
+        if let Some(tools) = body.get("tools") {
+            for t in tools.as_array().ok_or_else(invalid)? {
+                keys(t, &["type", "name", "description", "parameters", "strict"])?;
+                if t["type"] != "function"
+                    || !t["name"].is_string()
+                    || !t["parameters"].is_object()
+                    || t.get("strict").is_some_and(|v| v != &Value::Bool(false))
+                {
+                    return Err(invalid());
+                }
+            }
+        }
+        if let Some(reasoning) = body.get("reasoning") {
+            keys(reasoning, &["effort"])?;
+            if !reasoning["effort"].is_string() {
+                return Err(invalid());
+            }
+        }
+        let mut request = body.clone();
+        request["model"] = upstream_model.into();
+        let context = build_codex_tool_context_from_request(&request);
+        let mut converted = responses_to_chat_completions_with_reasoning(request, None, false)
+            .map_err(|_| invalid())?;
+        if body.get("reasoning").is_some() && converted.get("reasoning_effort").is_none() {
+            return Err(invalid());
+        }
+        // A false strict flag is already enforced by allowing only strict=false above.
+        if let Some(tools) = converted.get_mut("tools").and_then(Value::as_array_mut) {
+            for tool in tools {
+                if tool["function"]["strict"] == false {
+                    if let Some(f) = tool["function"].as_object_mut() {
+                        f.remove("strict");
+                    }
+                }
+            }
+        }
+        let mut checked = converted.clone();
+        if let Some(obj) = checked.as_object_mut() {
+            if let Some(max) = obj.remove("max_completion_tokens") {
+                if obj.insert("max_tokens".into(), max).is_some() {
+                    return Err(invalid());
+                }
+            }
+        }
+        let req: ChatReq = serde_json::from_value(checked).map_err(|_| invalid())?;
+        req.validate()?;
+        // Do not allow desktop history repair to silently replace malformed tool calls.
+        let history = body["input"].as_array();
+        let calls = history.map_or(0, |items| {
+            items
+                .iter()
+                .filter(|i| i["type"] == "function_call")
+                .count()
+        });
+        let outputs = history.map_or(0, |items| {
+            items
+                .iter()
+                .filter(|i| i["type"] == "function_call_output")
+                .count()
+        });
+        if req
+            .messages
+            .iter()
+            .map(|m| m.tool_calls.len())
+            .sum::<usize>()
+            != calls
+            || req.messages.iter().filter(|m| m.role == "tool").count() != outputs
+        {
+            return Err(invalid());
+        }
+        Ok((converted, Self { context }))
+    }
+
+    pub fn finish_json(self, body: Value) -> Result<Value, RelayError> {
+        let body = crate::cc_switch::unwrap_chat_completion_envelope(body);
+        let choices = body["choices"]
+            .as_array()
+            .filter(|a| a.len() == 1)
+            .ok_or_else(upstream)?;
+        if !matches!(
+            choices[0]["finish_reason"].as_str(),
+            Some("stop" | "tool_calls" | "length")
+        ) {
+            return Err(upstream());
+        }
+        let reported = crate::cc_switch::parse_usage(&body).is_some();
+        let mut result = chat_completion_to_response_with_context(body, &self.context)
+            .map_err(|_| upstream())?;
+        validate_output(&result["output"])?;
+        if !reported {
+            result["usage"] = Value::Null;
+        }
+        Ok(result)
+    }
+    pub fn stream(self) -> CodexChatStream {
+        CodexChatStream {
+            state: ChatToResponsesState::with_tool_context(self.context),
+            bytes: 0,
+            sequence: 0,
+        }
+    }
+}
+fn validate_item(item: &Value) -> Result<(), RelayError> {
+    if item["type"] == "function_call" {
+        let call = serde_json::json!({"id":item["call_id"],"type":"function","function":{"name":item["name"],"arguments":item["arguments"]}});
+        let call: relay_core::ChatToolCall =
+            serde_json::from_value(call).map_err(|_| upstream())?;
+        call.validate().map_err(|_| upstream())?;
+    }
+    Ok(())
+}
+fn validate_output(output: &Value) -> Result<(), RelayError> {
+    for item in output.as_array().ok_or_else(upstream)? {
+        validate_item(item)?;
+    }
+    Ok(())
+}
+pub struct CodexChatStream {
+    state: ChatToResponsesState,
+    bytes: usize,
+    sequence: u64,
+}
+impl CodexChatStream {
+    pub fn push(&mut self, chunk: &Value) -> Result<Vec<Value>, RelayError> {
+        self.bytes = self.bytes.saturating_add(chunk.to_string().len());
+        if self.bytes > 16 * 1024 * 1024
+            || chunk.get("error").is_some()
+            || chunk["choices"].as_array().is_none_or(|a| a.len() > 1)
+        {
+            return Err(upstream());
+        }
+        let events = self.state.handle_chat_chunk(chunk);
+        self.decode(events)
+    }
+    pub fn finish(&mut self) -> Result<Vec<Value>, RelayError> {
+        if !matches!(
+            self.state.finish_reason.as_deref(),
+            Some("stop" | "tool_calls" | "length")
+        ) {
+            return Err(upstream());
+        }
+        let events = self.state.finalize();
+        self.decode(events)
+    }
+    fn decode(&mut self, events: Vec<bytes::Bytes>) -> Result<Vec<Value>, RelayError> {
+        let mut out = Vec::new();
+        for event in events {
+            let text = std::str::from_utf8(&event).map_err(|_| upstream())?;
+            let data = text
+                .lines()
+                .find_map(|s| s.strip_prefix("data: "))
+                .ok_or_else(upstream)?;
+            let mut value: Value = serde_json::from_str(data).map_err(|_| upstream())?;
+            if value["type"] == "response.failed" {
+                return Err(upstream());
+            }
+            if value["type"] == "response.output_item.done" {
+                validate_item(&value["item"])?;
+            }
+            if value["type"] == "response.completed" {
+                validate_output(&value["response"]["output"])?;
+                if value["response"]["status"] == "incomplete" {
+                    value["type"] = "response.incomplete".into();
+                }
+            }
+            value["sequence_number"] = self.sequence.into();
+            self.sequence = self.sequence.saturating_add(1);
+            out.push(value);
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn relay_boundary_converts_basic_stateless_requests_and_rejects_unknowns() {
+        let body = json!({"model":"alias","input":"hello","stream":true,"store":false,
+            "tools":[{"type":"function","name":"read_file","parameters":{"type":"object"}}]});
+        let (chat, bridge) = CodexChatBridge::prepare(&body, "provider-model").unwrap();
+        assert_eq!(chat["model"], "provider-model");
+        assert_eq!(chat["messages"][0]["content"], "hello");
+        assert_eq!(chat["stream_options"]["include_usage"], true);
+        let mut state = bridge.stream();
+        let events=state.push(&json!({"id":"chatcmpl-1","model":"provider-model","choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]})).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| e["type"] == "response.output_text.delta")
+        );
+        let events = state.finish().unwrap();
+        assert_eq!(events.last().unwrap()["type"], "response.completed");
+        let mut bad = body.clone();
+        bad["previous_response_id"] = "resp_other".into();
+        assert!(CodexChatBridge::prepare(&bad, "provider-model").is_err());
+        let mut bad = body;
+        bad["store"] = true.into();
+        assert!(CodexChatBridge::prepare(&bad, "provider-model").is_err());
+    }
+    #[test]
+    fn relay_boundary_rejects_truncated_stream_completion() {
+        let (_, bridge) =
+            CodexChatBridge::prepare(&json!({"model":"m","input":"x","stream":true}), "m").unwrap();
+        let mut state = bridge.stream();
+        state
+            .push(&json!({"choices":[{"delta":{"content":"partial"}}]}))
+            .unwrap();
+        assert!(state.finish().is_err());
+    }
+}

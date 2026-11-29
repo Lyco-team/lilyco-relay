@@ -472,49 +472,36 @@ pub async fn api_openai_responses(
     if body.get("stream").is_some_and(|v| !v.is_boolean()) {
         return st.err_response(&headers, RelayError::InvalidInput("stream must be boolean".into()));
     }
-    if body["stream"] == true {
-        let ledger = st.ledger.clone();
-        let model_id = model.id.clone();
-        let key_rec = verified.record;
-        let guard = tokio::spawn(async move {
-            let hold = ledger.pre_hold_paid(&key_rec, est_hold).await?;
-            Ok::<_, RelayError>(BillingGuard::new(ledger, StreamBilling { hold, model_id, rate, policy }, est_tokens))
-        }).await;
-        let mut guard = match guard {
-            Ok(Ok(g)) => g,
-            Ok(Err(e)) => return st.err_response(&headers,e),
-            Err(_) => return st.err_response(&headers,RelayError::Storage("stream reservation failed".into())),
-        };
-        let pool = st.ledger.find_live_channels_with_owner(&model.id, &model.channel_id).await.unwrap_or_default();
-        return match st.router.open_responses_stream(&model,&body,&pool).await {
-            Ok(resp) => super::stream::responses_stream(resp,guard),
-            Err(e) => {
-                guard.set_outcome(RequestOutcome::Failed);
-                if let Err(settle) = guard.settle().await { return st.err_response(&headers,settle); }
-                st.err_response(&headers,e)
-            }
-        };
-    }
-    let hold = match st.ledger.pre_hold_paid(&verified.record, est_hold).await {
-        Ok(h) => h,
-        Err(e) => return st.err_response(&headers, e),
+    let ledger = st.ledger.clone();
+    let model_id = model.id.clone();
+    let key_rec = verified.record;
+    let guard = tokio::spawn(async move {
+        let hold = ledger.pre_hold_paid(&key_rec, est_hold).await?;
+        Ok::<_, RelayError>(BillingGuard::new(ledger, StreamBilling { hold, model_id, rate, policy }, est_tokens))
+    }).await;
+    let mut guard = match guard {
+        Ok(Ok(g)) => g,
+        Ok(Err(e)) => return st.err_response(&headers,e),
+        Err(_) => return st.err_response(&headers,RelayError::Storage("responses reservation failed".into())),
     };
-    let pool = st.ledger.find_live_channels_with_owner(&model.id, &model.channel_id).await.unwrap_or_default();
-    match st.router.forward_json_endpoint_with_pool(&model, "responses", &body, &pool).await {
-        Ok(mut val) => {
-            let usage = relay_protocol::cc_switch::parse_usage(&val)
-                .map(|u| u.billing_usage())
-                .unwrap_or(TokenUsage { prompt_tokens: est_tokens, completion_tokens: 128 });
-            let actual = policy.apply_discount(rate.calculate_credits(usage));
-            if let Err(e) = st.ledger.settle_hold(&hold, &model.id, usage, actual).await {
-                return st.err_response(&headers,e);
-            }
-            super::stream::strip_upstream_cost(&mut val);
-            Json(val).into_response()
+    let pool = match st.ledger.find_live_channels_with_owner(&model.id, &model.channel_id).await {
+        Ok(pool)=>pool,
+        Err(e)=> {
+            guard.set_outcome(RequestOutcome::Failed);
+            if let Err(settle)=guard.settle().await {return st.err_response(&headers,settle);}
+            return st.err_response(&headers,e);
         }
+    };
+    match st.router.open_responses_request(&model,&body,&pool).await {
+        Ok(resp) if body["stream"] == true => super::stream::responses_stream(resp,guard),
+        Ok(resp)=>match super::stream::responses_json(resp,guard).await {
+            Ok(value)=>Json(value).into_response(),
+            Err(e)=>st.err_response(&headers,e),
+        },
         Err(e) => {
-            let _ = st.ledger.refund_hold(&hold, &model.id).await;
-            st.err_response(&headers, e)
+            guard.set_outcome(RequestOutcome::Failed);
+            if let Err(settle) = guard.settle().await { return st.err_response(&headers,settle); }
+            st.err_response(&headers,e)
         }
     }
 }

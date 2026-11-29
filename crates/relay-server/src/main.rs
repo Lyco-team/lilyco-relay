@@ -151,6 +151,10 @@ mod tests {
     }
 
     async fn spawn_test_relay() -> (SocketAddr, RelayLedger, String) {
+        spawn_test_relay_with_provider("gemini_openai","gemini-2.5-flash").await
+    }
+
+    async fn spawn_test_relay_with_provider(provider:&str,upstream_model:&str) -> (SocketAddr,RelayLedger,String) {
         let up_url = spawn_mock_upstream().await;
         let cfg = GatewayConfig {
             server: ServerSection {
@@ -181,7 +185,7 @@ mod tests {
         let catalog = ModelsCatalog {
             channels: vec![ChannelConfig {
                 id: "mock-gemini".into(),
-                provider: "gemini_openai".into(),
+                provider: provider.into(),
                 base_url: up_url.clone(),
                 api_key_env: "TEST_UP_KEY_UNUSED".into(),
                 weight: 100,
@@ -190,7 +194,7 @@ mod tests {
             models: vec![ModelConfig {
                 id: "gemini-2.5-flash".into(),
                 channel_id: "mock-gemini".into(),
-                upstream_model: "gemini-2.5-flash".into(),
+                upstream_model: upstream_model.into(),
                 input_per_m: 10,
                 output_per_m: 40,
                 allow_free: false,
@@ -203,7 +207,7 @@ mod tests {
         // Use an isolated DB-backed mock channel instead of mutating process-wide environment.
         ledger.upsert_channel(&relay_core::ChannelUpsertReq {
             id: "mock-gemini".into(),
-            provider: "gemini_openai".into(),
+            provider: provider.into(),
             endpoint: relay_core::ChannelEndpoint {
                 name: "mock".into(),
                 base_url: up_url,
@@ -425,6 +429,60 @@ mod tests {
         assert_eq!(stats.total_requests,1);
         assert_eq!(stats.total_prompt_tokens,12);
         assert_eq!(stats.total_completion_tokens,8);
+    }
+
+    #[tokio::test]
+    async fn chat_only_responses_tools_and_billing() {
+        let (addr,ledger,api_key)=spawn_test_relay_with_provider("openai_chat","gpt-5").await;
+        let client=reqwest::Client::new();
+        let url=format!("http://{addr}/v1/responses");
+        let mut body=serde_json::json!({
+            "model":"gemini-2.5-flash","input":"read src/lib.rs","store":false,
+            "reasoning":{"effort":"high"},
+            "tools":[{"type":"function","name":"read_file","parameters":{"type":"object"}}]
+        });
+        let res=client.post(&url).bearer_auth(&api_key).json(&body).send().await.unwrap();
+        let status=res.status();
+        let reply:serde_json::Value=res.json().await.unwrap();
+        assert_eq!(status,200,"{reply}");
+        let call=&reply["output"][0];
+        assert_eq!(call["type"],"function_call");
+        assert_eq!(call["call_id"],"call_mock_1");
+        assert_eq!(call["name"],"read_file");
+        assert_eq!(reply["usage"]["input_tokens"],12);
+        body["input"]=serde_json::json!([
+            {"type":"message","role":"user","content":"read src/lib.rs"},
+            call,
+            {"type":"function_call_output","call_id":"call_mock_1","output":"fixture contents"}
+        ]);
+        let res=client.post(&url).bearer_auth(&api_key).json(&body).send().await.unwrap();
+        let status=res.status();
+        let reply:serde_json::Value=res.json().await.unwrap();
+        assert_eq!(status,200,"{reply}");
+        assert_eq!(reply["output"][0]["content"][0]["text"],"Read complete");
+        body["input"]="read".into();
+        body["stream"]=true.into();
+        let res=client.post(&url).bearer_auth(&api_key).json(&body).send().await.unwrap();
+        assert_eq!(res.status(),200);
+        let text=res.text().await.unwrap();
+        let frames=text.lines().filter_map(|s|s.strip_prefix("data: ")).map(|s|serde_json::from_str::<serde_json::Value>(s).unwrap()).collect::<Vec<_>>();
+        assert!(frames.iter().any(|v|v["type"]=="response.function_call_arguments.delta"));
+        let last=frames.last().unwrap();
+        assert_eq!(last["type"],"response.completed");
+        assert_eq!(last["response"]["output"][0]["call_id"],"call_stream");
+        assert_eq!(last["response"]["output"][0]["arguments"],r#"{"path":"src/lib.rs"}"#);
+        assert_eq!(last["response"]["usage"]["input_tokens"],12);
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,97);
+        let stats=ledger.dashboard_stats().await.unwrap();
+        assert_eq!(stats.total_requests,3);
+        assert_eq!(stats.total_prompt_tokens,36);
+        assert_eq!(stats.total_completion_tokens,24);
+        body["input"]="truncate".into();
+        let res=client.post(&url).bearer_auth(&api_key).json(&body).send().await.unwrap();
+        let text=res.text().await.unwrap();
+        assert!(text.contains("event: error"));
+        assert!(!text.contains("event: response.completed"));
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,96);
     }
 
     #[tokio::test]
