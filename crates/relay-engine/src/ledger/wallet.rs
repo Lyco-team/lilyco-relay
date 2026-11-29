@@ -1,3 +1,6 @@
+use base64::Engine as _;
+use ring::rand::{SecureRandom, SystemRandom};
+
 use relay_core::{
     KeyIssueReq, KeyScope, KeyUpdateReq, ModelUsageBreakdown, RelayError, ResellKeyBatchReq,
     TokenUsage, UsageLogItem,
@@ -203,6 +206,11 @@ impl RelayLedger {
         {
             return Err(RelayError::InsufficientPaid("sub-key quota limit reached".into()));
         }
+        // Generate a unique receipt before debiting; concurrent requests cannot share a second-based ID.
+        let mut random = [0u8; 16];
+        SystemRandom::new().fill(&mut random)
+            .map_err(|_| RelayError::Storage("unable to generate hold receipt".into()))?;
+        let hold_id = format!("h_{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random));
         let wallet = self.get_wallet(&key.username).await?;
         if wallet.paid_credits < hold_credits {
             return Err(RelayError::InsufficientPaid(format!(
@@ -219,7 +227,6 @@ impl RelayLedger {
                 .await
                 .map_err(map_db)?;
         }
-        let hold_id = format!("h_{}_{}", key.id, now_unix());
         Ok(HoldReceipt {
             hold_id,
             username: key.username.clone(),

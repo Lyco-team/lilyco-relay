@@ -272,6 +272,33 @@ mod tests {
     };
 
     #[tokio::test]
+    async fn rapid_holds_have_distinct_receipts_and_usage_rows() {
+        let db = RelayLedger::open(":memory:").await.unwrap();
+        db.sync_portal_wallet("alice", 100).await.unwrap();
+        let (_, key) = db.issue_key("alice", &KeyIssueReq {
+            name: "rapid".into(),
+            quota_limit: 100,
+            rpm_limit: 60,
+            scope: KeyScope {
+                allowed_models: vec!["model".into()],
+                allowed_ips: String::new(),
+                expired_unix: 0,
+                group_name: "default".into(),
+            },
+        }).await.unwrap();
+        let first = db.pre_hold_paid(&key, 1).await.unwrap();
+        let second = db.pre_hold_paid(&key, 1).await.unwrap();
+        assert_ne!(first.hold_id, second.hold_id);
+        let usage = relay_core::TokenUsage { prompt_tokens: 12, completion_tokens: 8 };
+        db.settle_hold(&first, "model", usage, 1).await.unwrap();
+        db.settle_hold(&second, "model", usage, 1).await.unwrap();
+        assert_eq!(db.get_wallet("alice").await.unwrap().paid_credits, 98);
+        let stats = db.dashboard_stats().await.unwrap();
+        assert_eq!(stats.total_requests, 2);
+        assert_eq!(stats.total_credits_charged, 2);
+    }
+
+    #[tokio::test]
     async fn rbac_roles_key_quotas_and_usage_logs_work() {
         let db = RelayLedger::open(":memory:").await.unwrap();
         db.sync_portal_wallet("alice", 100).await.unwrap();
