@@ -117,8 +117,6 @@ impl RelayLedger {
         self.get_user_policy(&u).await
     }
 
-    /// Count active API keys owned by a user (enforces per-role max_keys quota).
-
     /// Admin list users with RBAC policy and dual-wallet balances.
     pub async fn list_users(&self, limit: i64) -> Result<Vec<AdminUserSummary>, RelayError> {
         let mut rows = self
