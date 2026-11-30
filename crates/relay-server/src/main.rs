@@ -223,11 +223,12 @@ mod tests {
             assert_eq!(headers["x-goog-api-key"],"test-only-upstream");
             assert!(headers.get("authorization").is_none());
             assert_eq!(req["generationConfig"]["maxOutputTokens"],512);
-            assert_eq!(req["tools"][0]["functionDeclarations"][0]["name"],"read_file");
+            let name=req["tools"][0]["functionDeclarations"][0]["name"].as_str().unwrap();
+            assert!(matches!(name,"read_file"|"fixture__read_file"));
             assert!(req.get("metadata").is_none());
             let parts=req["contents"].as_array().unwrap().iter().filter_map(|c|c["parts"].as_array()).flatten().collect::<Vec<_>>();
-            let replay=parts.iter().any(|p|p["functionResponse"]["name"]=="read_file");
-            let output=if replay{json!([{"text":"Read complete"}])}else{json!([{"functionCall":{"name":"read_file","args":{"path":"fixture.txt"}}}])};
+            let replay=parts.iter().any(|p|p["functionResponse"]["name"]==name);
+            let output=if replay{json!([{"text":"Read complete"}])}else{json!([{"functionCall":{"name":name,"args":{"path":"fixture.txt"}}}])};
             let usage=json!({"promptTokenCount":20,"totalTokenCount":28,"candidatesTokenCount":8,"cachedContentTokenCount":5});
             let final_frame=json!({"responseId":"gemini_fixture","modelVersion":"gemini-2.5-flash","candidates":[{"content":{"role":"model","parts":output},"finishReason":"STOP"}],"usageMetadata":usage});
             if method=="gemini-2.5-flash:generateContent"{return axum::Json(final_frame).into_response();}
@@ -573,6 +574,62 @@ stream_max_retries = 0
         assert!(output.status.success(),"CLI failed: {}",String::from_utf8_lossy(&output.stderr));
         assert!(String::from_utf8_lossy(&output.stdout).contains("LOCAL_RELAY_OK"));
         assert_eq!(ledger.dashboard_stats().await.unwrap().total_requests,1);
+    }
+
+    #[tokio::test]
+    async fn codex_native_gemini_namespace_replay_cache_and_truncation(){
+        let (addr,ledger,key)=spawn_test_relay_with_provider("gemini_native","gemini-2.5-flash").await;
+        let client=reqwest::Client::new();
+        let url=format!("http://{addr}/v1/responses");
+        let mut body=serde_json::json!({"model":"gemini-2.5-flash","input":"read","store":false,
+            "tools":[{"type":"namespace","name":"fixture","tools":[{"type":"function","name":"read_file","parameters":{"type":"object"},"strict":false}]}]});
+        let res=client.post(&url).bearer_auth(&key).json(&body).send().await.unwrap();
+        let status=res.status();let reply:serde_json::Value=res.json().await.unwrap();
+        assert_eq!(status,200,"{reply}");
+        let call=reply["output"][0].clone();
+        assert_eq!(call["type"],"function_call");
+        assert_eq!(call["name"],"read_file");
+        assert_eq!(call["namespace"],"fixture");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(call["arguments"].as_str().unwrap()).unwrap()["path"],"fixture.txt");
+        assert_eq!(reply["usage"]["input_tokens"],20);
+        assert_eq!(reply["usage"]["input_tokens_details"]["cached_tokens"],5);
+        body["input"]=serde_json::json!([{"role":"user","content":"read"},
+            {"type":"function_call","call_id":call["call_id"],"name":call["name"],"namespace":call["namespace"],"arguments":call["arguments"]},
+            {"type":"function_call_output","call_id":call["call_id"],"output":"fixture result"}]);
+        let res=client.post(&url).bearer_auth(&key).json(&body).send().await.unwrap();
+        let status=res.status();let reply:serde_json::Value=res.json().await.unwrap();
+        assert_eq!(status,200,"{reply}");
+        assert_eq!(reply["output"][0]["content"][0]["text"],"Read complete");
+        body["input"]="read".into();
+        body["stream"]=true.into();
+        let res=client.post(&url).bearer_auth(&key).json(&body).send().await.unwrap();
+        let status=res.status();let text=res.text().await.unwrap();
+        assert_eq!(status,200,"{text}");
+        let frames=text.lines().filter_map(|s|s.strip_prefix("data: ")).map(|s|serde_json::from_str::<serde_json::Value>(s).unwrap()).collect::<Vec<_>>();
+        let end=frames.last().unwrap();
+        assert_eq!(end["type"],"response.completed","{text}");
+        assert_eq!(end["response"]["output"][0]["namespace"],"fixture");
+        assert_eq!(end["response"]["usage"]["input_tokens"],20);
+        assert_eq!(end["response"]["usage"]["output_tokens"],8);
+        assert_eq!(end["response"]["usage"]["input_tokens_details"]["cached_tokens"],5);
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,97);
+        let stats=ledger.usage_analytics(Some("alice"),30).await.unwrap();
+        assert_eq!(stats["summary"]["input"],60);
+        assert_eq!(stats["summary"]["output"],24);
+        assert_eq!(stats["summary"]["cache_read"],15);
+        body["input"]="truncate".into();
+        let text=client.post(&url).bearer_auth(&key).json(&body).send().await.unwrap().text().await.unwrap();
+        assert!(text.contains("event: error"),"{text}");
+        assert!(!text.contains("event: response.completed"),"{text}");
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,96);
+        body["stream"]=false.into();
+        body["reasoning"]=serde_json::json!({"effort":"high"});
+        let res=client.post(&url).bearer_auth(&key).json(&body).send().await.unwrap();
+        assert_eq!(res.status(),400);
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,96);
+        let res=client.post(&url).json(&body).send().await.unwrap();
+        assert_eq!(res.status(),401);
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,96);
     }
 
     #[tokio::test]

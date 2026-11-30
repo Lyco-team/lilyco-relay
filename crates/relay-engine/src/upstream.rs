@@ -816,6 +816,11 @@ impl UpstreamRouter {
             let payload=relay_protocol::ClaudeResponsesBridge::prepare(body,model)?;
             return self.send_responses_request(route,&payload).await;
         }
+        self.send_claude_gemini((base,key),body,model).await
+    }
+
+    async fn send_claude_gemini(&self,endpoint:(&str,&str),body:&serde_json::Value,model:&str)->Result<reqwest::Response,RelayError>{
+        let (base,key)=endpoint;
         let model=crate::gemini_adapter::clean_model_id(model);
         if model.is_empty()||!model.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')){
             return Err(RelayError::InvalidInput("invalid Gemini model path".into()));
@@ -877,6 +882,14 @@ impl UpstreamRouter {
         let mut anthropic_bridge=None;
         let model=payload["model"].as_str()
             .ok_or_else(||RelayError::InvalidInput("missing upstream model".into()))?;
+        if provider=="gemini_native"{
+            // Preserve one per-request namespace map across both conversions.
+            let model=crate::gemini_adapter::clean_model_id(model);
+            let (anthropic,bridge)=relay_protocol::CodexAnthropicBridge::prepare(payload,&model)?;
+            let mut response=self.send_claude_gemini((base_url,key),&anthropic,&model).await?;
+            response.extensions_mut().insert(bridge);
+            return Ok(response);
+        }
         let (path,body)=match provider {
             "openai_chat" | "gemini_openai" => {
                 let (body,bridge)=relay_protocol::CodexChatBridge::prepare(payload,model)?;

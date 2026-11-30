@@ -14,7 +14,7 @@ MIT 许可与版权：third_party/cc-switch/LICENSE。参考源码位于 ~/code/
 | providers/codex_chat_history.rs、codex_chat_tool_history.rs、codex_compaction.rs | 后两项已移植内核，历史持久化待移植 | 先解决租户、会话和历史存储隔离 |
 | providers/codex_responses_arguments.rs、codex_responses_sse.rs | SSE 内核已移植；arguments 待评估 | 审核重复 JSON 键策略、流式状态机 |
 | providers/transform_codex_anthropic.rs、streaming_codex_anthropic.rs、transform_responses.rs、streaming_responses.rs | 四个内核及原版测试已移植；双向 stateless HTTP 已接入 | anthropic_native 与 openai_responses 显式渠道；签名 Thinking 和真实渠道验收待完成 |
-| providers/transform_gemini.rs、streaming_gemini.rs、gemini_schema.rs、gemini_shadow.rs | 四个内核及原测试已移植；Claude → Gemini 原生 HTTP 已接入 | 显式 gemini_native 渠道；签名缓存与 Codex 原生路径仍待接入 |
+| providers/transform_gemini.rs、streaming_gemini.rs、gemini_schema.rs、gemini_shadow.rs | 四个内核及原测试已移植；Claude/Codex → Gemini 原生 HTTP 已接入 | 显式 gemini_native 渠道；签名缓存及真实渠道验收仍待完成 |
 | providers/transform_codex_chat_gemini_schema.rs、transform_codex_chat_moonshot_schema.rs、transform_codex_responses_* | 待移植 | 按厂商问题及原测试逐项评估 |
 | sse.rs、content_encoding.rs、json_canonical.rs、error_mapper.rs、media_sanitizer.rs、tool_media.rs | SSE、canonical、tool_media 已移植；其余待评估 | 优先独立纯模块；保留已有成熟依赖及严格校验 |
 | usage/calculator.rs、usage/logger.rs、handler_config.rs | 部分等价、待复用 | 保留独立多租户账本；上游真实成本与销售价格区分 |
@@ -100,3 +100,12 @@ MIT 许可与版权：third_party/cc-switch/LICENSE。参考源码位于 ~/code/
 - Mock HTTP regression covers native path/header, synthesized tool ID replay, JSON/SSE, split usage, cache, wallet and truncation. No live provider request, no deployment. Rollback: revert the stage commit on isolated worktree.
 
 - Verification: 716 protocol tests and 751 default workspace tests passed; one optional Codex CLI smoke test ignored. Cargo check and clippy passed (warnings remain); TypeScript/Vite build passed (large bundle warnings remain).
+
+## Gemini native HTTP: Codex stateless path
+
+- /v1/responses now supports explicit gemini_native channels using the pinned CC Switch Responses → Anthropic → Gemini request converter chain and the inverse response chain. Reuse the existing native Gemini HTTP sender, mapped model, x-goog-api-key and channel quota/cooldown policy. Both bridges are attached only to the individual upstream response; namespace identity survives both conversions without process-global state.
+- Shared Gemini streaming path performs raw usage observation, bounded data processing, terminal verification and settlement exactly once; Anthropic lifecycle events feed the existing strict Responses state machine. Adapt tool block initial input to an empty object before the subsequent argument delta. Terminal Responses completion/incompletion is emitted only after settlement. Invalid or truncated SSE produces a sanitized protocol-specific error. No retry after possible acceptance. JSON and SSE preserve raw inclusive input, cache hits and output usage; no second charge on intermediate Anthropic usage. Existing Claude Gemini path retains its own event format.
+- Mock HTTP covers namespace tool flattening/unflattening, synthesized tool IDs, two-turn result replay, native request path/authentication, split usage snapshots/trailing cache usage, single wallet charge, truncation, unsupported reasoning refund and missing credentials. The current stateless adapter is not a direct independent Gemini Responses protocol, and composed converters retain their existing restrictions: active Thinking, signed history, strict tools, unsupported parallel-disable semantics, hosted tools and signature placeholders are rejected. Tools are buffered until end. Gemini 3+ tool history requiring real signatures remains unavailable until tenant-bound provenance; no real provider or multimodal verification in this change.
+- No dependency or Web changes. No dev deployment. Rollback: revert the stage commit on isolated worktree.
+
+- Verification: 716 protocol tests and 752 default workspace tests passed; one optional Codex CLI smoke test ignored. Cargo check passed.

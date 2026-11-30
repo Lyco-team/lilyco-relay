@@ -151,6 +151,7 @@ impl Drop for BillingGuard {
 pub(super) async fn responses_json(upstream:reqwest::Response,mut guard:BillingGuard)->Result<Value,RelayError>{
     guard.set_route(&upstream);
     let bridge=upstream.extensions().get::<relay_protocol::CodexChatBridge>().cloned();
+    let gemini=upstream.extensions().get::<relay_protocol::ClaudeGeminiBridge>().cloned();
     let anthropic=upstream.extensions().get::<relay_protocol::CodexAnthropicBridge>().cloned();
     let raw:Value=match upstream.json().await {
         Ok(value)=>value,
@@ -162,12 +163,15 @@ pub(super) async fn responses_json(upstream:reqwest::Response,mut guard:BillingG
     };
     guard.observe(&raw);
     if guard.usage.upstream.is_none() {
-        let content=raw.get("output").or_else(||raw.get("choices")).or_else(||raw.get("content"));
+        let content=raw.get("output").or_else(||raw.get("choices")).or_else(||raw.get("content")).or_else(||raw.get("candidates"));
         guard.usage.chars=content.map_or(0,|v|v.to_string().len() as u64);
     }
     let result=if raw.get("error").is_some() || raw["status"]=="failed" {
         Err(RelayError::UpstreamFailed("upstream response failed".into()))
-    } else if let Some(bridge)=bridge {bridge.finish_json(raw)} else if let Some(bridge)=anthropic {bridge.finish_json(raw)} else {Ok(raw)};
+    } else if let Some(bridge)=bridge {bridge.finish_json(raw)} else if let Some(bridge)=anthropic {
+        if let Some(gemini)=gemini{gemini.finish_json(raw).and_then(|value|bridge.finish_json(value))}
+        else{bridge.finish_json(raw)}
+    } else {Ok(raw)};
     match result {
         Ok(mut value)=>{
             guard.set_outcome(if value["status"]=="incomplete" {RequestOutcome::Incomplete} else {RequestOutcome::Success});
@@ -270,10 +274,14 @@ pub(super) async fn claude_native_json(upstream:reqwest::Response,mut guard:Bill
     result
 }
 
-pub(super) fn claude_gemini_stream(upstream:reqwest::Response,mut guard:BillingGuard)->Response{
+pub(super) fn claude_gemini_stream(upstream:reqwest::Response,guard:BillingGuard)->Response{
+    gemini_translated_stream(upstream,guard,None)
+}
+fn gemini_translated_stream(upstream:reqwest::Response,mut guard:BillingGuard,mut codex:Option<relay_protocol::CodexAnthropicStream>)->Response{
     guard.set_route(&upstream);
     let bridge=upstream.extensions().get::<relay_protocol::ClaudeGeminiBridge>().cloned();
     let stream=async_stream::stream!{
+        let responses=codex.is_some();
         let mut end=None;
         let mut stopped=false;
         let mut failed=false;
@@ -352,7 +360,20 @@ pub(super) fn claude_gemini_stream(upstream:reqwest::Response,mut guard:BillingG
                             value["message"]["stop_reason"]=Value::Null;
                             value["message"]["stop_sequence"]=Value::Null;
                         }
-                        yield Ok::<Event,Infallible>(Event::default().event(kind).data(value.to_string()));
+                        if let Some(converter)=codex.as_mut(){
+                            if kind=="content_block_start" && value["content_block"]["type"]=="tool_use"{
+                                // Gemini's converter emits arguments in a later delta.
+                                value["content_block"]["input"]=json!({});
+                            }
+                            let Ok(frames)=converter.push(&value) else{failed=true;break;};
+                            for frame in frames{
+                                let Some(kind)=frame["type"].as_str() else{failed=true;break;};
+                                yield Ok::<Event,Infallible>(Event::default().event(kind).data(frame.to_string()));
+                            }
+                            if failed{break;}
+                        }else{
+                            yield Ok::<Event,Infallible>(Event::default().event(kind).data(value.to_string()));
+                        }
                     }
                 }
             }
@@ -360,17 +381,44 @@ pub(super) fn claude_gemini_stream(upstream:reqwest::Response,mut guard:BillingG
         if stopped&&!failed{
             if let Some(mut value)=end{
                 if !guard.observation.metrics.usage.reported{value["usage"]=Value::Null;}
-                guard.set_outcome(if value["delta"]["stop_reason"]=="max_tokens"{RequestOutcome::Incomplete}else{RequestOutcome::Success});
-                if guard.settle().await.is_ok(){
-                    yield Ok::<Event,Infallible>(Event::default().event("message_delta").data(value.to_string()));
-                    yield Ok::<Event,Infallible>(Event::default().event("message_stop").data(json!({"type":"message_stop"}).to_string()));
-                    return;
+                let mut terminal_frames=vec![];
+                let valid=if let Some(converter)=codex.as_mut(){
+                    match converter.push(&value).and_then(|mut frames|{
+                        frames.extend(converter.push(&json!({"type":"message_stop"}))?);
+                        Ok(frames)
+                    }){
+                        Ok(frames)=>{
+                            terminal_frames=frames;
+                            terminal_frames.iter().any(|v|matches!(v["type"].as_str(),Some("response.completed"|"response.incomplete")))
+                        }
+                        Err(_)=>false
+                    }
+                }else{
+                    terminal_frames.push(value.clone());
+                    terminal_frames.push(json!({"type":"message_stop"}));
+                    true
+                };
+                if valid{
+                    guard.set_outcome(if value["delta"]["stop_reason"]=="max_tokens"{RequestOutcome::Incomplete}else{RequestOutcome::Success});
+                    if guard.settle().await.is_ok(){
+                        for mut frame in terminal_frames{
+                            let kind=frame["type"].as_str().unwrap_or("error").to_owned();
+                            if responses && matches!(kind.as_str(),"response.completed"|"response.incomplete") && !guard.observation.metrics.usage.reported{
+                                frame["response"]["usage"]=Value::Null;
+                            }
+                            strip_upstream_cost(&mut frame);
+                            yield Ok::<Event,Infallible>(Event::default().event(kind).data(frame.to_string()));
+                        }
+                        return;
+                    }
                 }
             }
         }
         guard.set_outcome(RequestOutcome::Failed);
         let _=guard.settle().await;
-        yield Ok::<Event,Infallible>(Event::default().event("error").data(json!({"type":"error","error":{"type":"api_error","message":"Gemini stream failed or truncated"}}).to_string()));
+        let error=if responses{json!({"type":"error","code":"upstream_error","message":"Gemini stream failed or truncated"})}
+            else{json!({"type":"error","error":{"type":"api_error","message":"Gemini stream failed or truncated"}})};
+        yield Ok::<Event,Infallible>(Event::default().event("error").data(error.to_string()));
     };
     let mut resp=Sse::new(stream).keep_alive(KeepAlive::default()).into_response();
     resp.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("no-cache"));
@@ -434,6 +482,9 @@ pub(super) fn responses_stream(upstream: reqwest::Response, mut guard: BillingGu
         return responses_converted_stream(upstream,guard,ResponsesConverter::Chat(bridge.stream()));
     }
     if let Some(bridge)=upstream.extensions().get::<relay_protocol::CodexAnthropicBridge>().cloned() {
+        if upstream.extensions().get::<relay_protocol::ClaudeGeminiBridge>().is_some(){
+            return gemini_translated_stream(upstream,guard,Some(bridge.stream()));
+        }
         return responses_converted_stream(upstream,guard,ResponsesConverter::Anthropic(bridge.stream()));
     }
     let stream = async_stream::stream! {
