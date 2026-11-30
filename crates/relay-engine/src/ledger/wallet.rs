@@ -101,8 +101,10 @@ impl RelayLedger {
         req.validate()?;
         let u = username.trim().to_ascii_lowercase();
         let ts = now_unix();
-        let raw_seed = format!("l42key:{u}:{}:{ts}", req.name);
-        let secret = format!("sk-l42-{}", &sha256_b64(&raw_seed)[..32]);
+        let mut random = [0u8; 32];
+        SystemRandom::new().fill(&mut random)
+            .map_err(|_| RelayError::Storage("unable to generate API key".into()))?;
+        let secret = format!("sk-l42-{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random));
         let key_hash = sha256_b64(&secret);
         let key_id = format!("key_{}", &key_hash[..12]);
         let allowed = req.scope.allowed_models.join(",");
