@@ -632,7 +632,9 @@ mod tests {
                     _ => (axum::http::StatusCode::UNAUTHORIZED, axum::Json(json!({"ok":false}))).into_response(),
                 }
             }))
-            .route("/primary/chat/completions", post(|| async { axum::http::StatusCode::TOO_MANY_REQUESTS }))
+            .route("/primary/chat/completions", post(|| async {
+                (axum::http::StatusCode::TOO_MANY_REQUESTS, [("retry-after", "120")])
+            }))
             .route("/backup/chat/completions", post(move |axum::Json(body): axum::Json<serde_json::Value>| {
                 let count = count.clone();
                 async move {
@@ -681,6 +683,28 @@ mod tests {
             axum::serve(listener,build_app(state).into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
         });
         (addr,ledger,key,calls)
+    }
+
+    #[tokio::test]
+    async fn upstream_backoff_reports_remaining_delay_without_charging() {
+        for first_stream in [false, true] {
+            let (addr,ledger,key,calls)=free_fallback_fixture().await;
+            let url=format!("http://{addr}/v1/chat/completions");
+            let client=reqwest::Client::new();
+            for stream in [first_stream,!first_stream,first_stream] {
+                let request=serde_json::json!({"model":"free:primary","stream":stream,"messages":[{"role":"user","content":"fixture"}]});
+                let resp=client.post(&url).bearer_auth(&key).json(&request).send().await.unwrap();
+                assert_eq!(resp.status(),502);
+                let delay=resp.headers()["retry-after"].to_str().unwrap().parse::<u64>().unwrap();
+                assert!((115..=120).contains(&delay),"{delay}");
+                let body:serde_json::Value=resp.json().await.unwrap();
+                assert_eq!(body["code"],"upstream_failed");
+            }
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst),0);
+            assert_eq!(ledger.dashboard_stats().await.unwrap().total_requests,3);
+            assert_eq!(ledger.dashboard_stats().await.unwrap().total_credits_charged,0);
+            assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,100);
+        }
     }
 
     #[tokio::test]
