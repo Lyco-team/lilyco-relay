@@ -14,7 +14,7 @@ MIT 许可与版权：third_party/cc-switch/LICENSE。参考源码位于 ~/code/
 | providers/codex_chat_history.rs、codex_chat_tool_history.rs、codex_compaction.rs | 后两项已移植内核，历史持久化待移植 | 先解决租户、会话和历史存储隔离 |
 | providers/codex_responses_arguments.rs、codex_responses_sse.rs | SSE 内核已移植；arguments 待评估 | 审核重复 JSON 键策略、流式状态机 |
 | providers/transform_codex_anthropic.rs、streaming_codex_anthropic.rs、transform_responses.rs、streaming_responses.rs | 四个内核及原版测试已移植；双向 stateless HTTP 已接入 | anthropic_native 与 openai_responses 显式渠道；签名 Thinking 和真实渠道验收待完成 |
-| providers/transform_gemini.rs、streaming_gemini.rs、gemini_schema.rs、gemini_shadow.rs | 待移植 | 校验媒体大小、工具 Schema、Thought Signature、上游真实能力 |
+| providers/transform_gemini.rs、streaming_gemini.rs、gemini_schema.rs、gemini_shadow.rs | 四个内核及原测试已移植 | HTTP 接入待完成；禁止在未建立租户与会话隔离之前开放 shadow 签名缓存 |
 | providers/transform_codex_chat_gemini_schema.rs、transform_codex_chat_moonshot_schema.rs、transform_codex_responses_* | 待移植 | 按厂商问题及原测试逐项评估 |
 | sse.rs、content_encoding.rs、json_canonical.rs、error_mapper.rs、media_sanitizer.rs、tool_media.rs | SSE、canonical、tool_media 已移植；其余待评估 | 优先独立纯模块；保留已有成熟依赖及严格校验 |
 | usage/calculator.rs、usage/logger.rs、handler_config.rs | 部分等价、待复用 | 保留独立多租户账本；上游真实成本与销售价格区分 |
@@ -83,3 +83,11 @@ MIT 许可与版权：third_party/cc-switch/LICENSE。参考源码位于 ~/code/
 - Mock HTTP regression covers two-turn tool replay, upstream model and stateless settings, stream argument fragments, cache read/write, wallet settlement, truncation, unsupported field rejection/refund and missing credentials. Full signed Thinking, real upstream/client verification, separate cache price rates and deployment remain pending. No new dependencies.
 
 - 本轮验收：627 项协议测试、661 项默认 workspace 测试通过；1 项可选 Codex CLI 测试未重跑。cargo check 与 clippy 通过（存在警告）；Web TypeScript/Vite 构建通过，保留既有大 chunk 警告。回滚方式：独立分支 revert 本阶段提交即可，dev 未部署。
+
+## Gemini native conversion core
+
+- Imported CC Switch transform_gemini.rs (including its tests submodule), streaming_gemini.rs, gemini_schema.rs and gemini_shadow.rs at e716d8d831e4abe776574b09ad1fe927aa62c2d3. Preserved MIT attribution. Reused existing Tokio test runtime in place of futures executor, corrected module imports and included the upstream make_default_adaptive_thinking_explicit helper. No new dependencies.
+- 87 additional upstream tests pass, covering function schemas, parallel calls with absent/empty IDs, tool result replay, cache accounting, thought-signature retention, media conversion, stream snapshots and thinking controls. 714 protocol tests pass.
+- These are isolated pure conversion modules, not an enabled native Gemini HTTP route. The desktop shadow cache uses provider/session keys only; do not enable it in Relay without tenant/API-key/channel provenance, bounded memory, isolation and expiry tests. The upstream skip-thought-signature placeholder must not be used to bypass validation in Relay. Gemini SSE core emits closing events on EOF; add a verified finish reason and sanitized error boundary before routing real requests. Preserve raw usage snapshots and billing, and reject unsupported state/media instead of silently discarding it. Existing gemini_openai routes unchanged.
+
+- Full workspace: 748 default tests passed, 1 optional Codex CLI test ignored. No Web changes or dev rollout.

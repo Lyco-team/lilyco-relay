@@ -199,3 +199,19 @@ fn clean_schema_inner(mut schema: Value, is_root: bool) -> Value {
     }
     schema
 }
+
+pub fn make_default_adaptive_thinking_explicit(body: &mut Value, client_model: Option<&str>) {
+    let Some(client_model) = client_model else {
+        return;
+    };
+    if body
+        .get("thinking")
+        .is_some_and(|thinking| !thinking.is_null())
+        || !crate::cc_switch_vendor::thinking_optimizer::adaptive_thinking_is_default(client_model)
+    {
+        return;
+    }
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("thinking".to_string(), json!({"type": "adaptive"}));
+    }
+}

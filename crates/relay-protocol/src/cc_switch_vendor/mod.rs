@@ -70,3 +70,8 @@ pub use relay_anthropic_bridge::{CodexAnthropicBridge, CodexAnthropicStream};
 
 mod relay_claude_responses;
 pub use relay_claude_responses::{ClaudeResponsesBridge, ClaudeResponsesStream};
+
+mod gemini_schema;
+mod gemini_shadow;
+mod streaming_gemini;
+mod transform_gemini;
