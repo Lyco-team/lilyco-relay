@@ -78,3 +78,8 @@ mod transform_gemini;
 
 mod relay_claude_gemini;
 pub use relay_claude_gemini::ClaudeGeminiBridge;
+
+mod relay_signature_store;
+pub use relay_signature_store::{
+    GeminiSignatureStore, ReplayPrincipal, ReplayRoute, ReplayScope, SignatureLimits,
+};

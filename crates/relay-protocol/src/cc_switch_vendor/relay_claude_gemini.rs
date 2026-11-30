@@ -1,6 +1,7 @@
 //! Stateless boundary around the pinned Gemini conversion core.
 use super::{
     relay_claude_responses::validate_message_blocks,
+    relay_signature_store::{GeminiSignatureStore, ReplayScope},
     streaming_gemini::create_anthropic_sse_stream_from_gemini,
     transform_gemini::{
         AnthropicToolSchemaHints, anthropic_to_gemini_with_shadow,
@@ -24,6 +25,24 @@ pub struct ClaudeGeminiBridge {
 }
 impl ClaudeGeminiBridge {
     pub fn prepare(body: &Value, model: &str) -> Result<(Value, Self), RelayError> {
+        Self::prepare_inner(body, model, None)
+    }
+
+    /// Opt-in conversion boundary for a trusted server caller. Not enabled
+    /// by any HTTP handler until authenticated scope propagation is wired.
+    pub fn prepare_scoped(
+        body: &Value,
+        model: &str,
+        replay: (&GeminiSignatureStore, ReplayScope),
+    ) -> Result<(Value, Self), RelayError> {
+        Self::prepare_inner(body, model, Some(replay))
+    }
+
+    fn prepare_inner(
+        body: &Value,
+        model: &str,
+        replay: Option<(&GeminiSignatureStore, ReplayScope)>,
+    ) -> Result<(Value, Self), RelayError> {
         let typed: AnthropicMsgReq = serde_json::from_value(body.clone()).map_err(|_| invalid())?;
         let chat = typed.to_chat_req()?;
         chat.validate()?;
@@ -42,16 +61,8 @@ impl ClaudeGeminiBridge {
         let mut request = body.clone();
         request["model"] = model.into();
         let hints = extract_anthropic_tool_schema_hints(&request);
-        let converted =
+        let mut converted =
             anthropic_to_gemini_with_shadow(request, None, None, None).map_err(|_| invalid())?;
-        // The upstream desktop core fills a skip placeholder for Gemini 3+ history.
-        // Do not send it: replay requires real, tenant-bound signatures.
-        if converted
-            .to_string()
-            .contains(super::codex_chat_common::GEMINI_SKIP_THOUGHT_SIGNATURE)
-        {
-            return Err(invalid());
-        }
         if body.pointer("/thinking/type").and_then(Value::as_str) == Some("disabled")
             && converted
                 .pointer("/generationConfig/thinkingConfig/thinkingBudget")
@@ -91,8 +102,57 @@ impl ClaudeGeminiBridge {
         {
             return Err(invalid());
         }
+        Self::restore_history(body, &mut converted, replay)?;
         Ok((converted, Self { hints }))
     }
+    fn restore_history(
+        body: &Value,
+        converted: &mut Value,
+        replay: Option<(&GeminiSignatureStore, ReplayScope)>,
+    ) -> Result<(), RelayError> {
+        // Match original exposed call order, never an ID selected by another
+        // client. The store additionally checks exact native name/args/ID.
+        let mut tools = body["messages"]
+            .as_array()
+            .ok_or_else(invalid)?
+            .iter()
+            .filter(|m| m["role"] == "assistant")
+            .filter_map(|m| m["content"].as_array())
+            .flatten()
+            .filter(|b| b["type"] == "tool_use");
+        for part in converted["contents"]
+            .as_array_mut()
+            .ok_or_else(invalid)?
+            .iter_mut()
+            .filter_map(|c| c["parts"].as_array_mut())
+            .flatten()
+        {
+            let tool = if part.get("functionCall").is_some() {
+                Some(tools.next().ok_or_else(invalid)?)
+            } else {
+                None
+            };
+            if part.get("thoughtSignature").is_none() && part.get("thought_signature").is_none() {
+                continue;
+            }
+            let (store, scope) = replay.ok_or_else(invalid)?;
+            let tool = tool.ok_or_else(invalid)?;
+            if part["thoughtSignature"] != super::codex_chat_common::GEMINI_SKIP_THOUGHT_SIGNATURE
+                || part.get("thought_signature").is_some()
+            {
+                return Err(invalid());
+            }
+            part.as_object_mut()
+                .ok_or_else(invalid)?
+                .remove("thoughtSignature");
+            store.restore(scope, tool, part)?;
+        }
+        if tools.next().is_some() {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     /// Validate raw chunks before they enter the upstream converter. Returns a
     /// terminal signal, independent of the converter's EOF behavior.
     pub fn validate_chunk(value: &Value) -> Result<bool, RelayError> {
@@ -172,6 +232,41 @@ impl ClaudeGeminiBridge {
         result["usage"] = usage;
         Ok(result)
     }
+    /// Capture genuine upstream tool signatures for JSON responses only.
+    /// Pairing is checked again by the store (including exact arguments).
+    pub fn finish_json_scoped(
+        &self,
+        body: Value,
+        replay: (&GeminiSignatureStore, ReplayScope),
+    ) -> Result<Value, RelayError> {
+        let result = self.finish_json(body.clone())?;
+        let Some(parts) = body
+            .pointer("/candidates/0/content/parts")
+            .and_then(Value::as_array)
+        else {
+            return Ok(result);
+        };
+        let native = parts
+            .iter()
+            .filter(|p| p.get("functionCall").is_some())
+            .collect::<Vec<_>>();
+        let exposed = result["content"]
+            .as_array()
+            .ok_or_else(upstream)?
+            .iter()
+            .filter(|p| p["type"] == "tool_use")
+            .collect::<Vec<_>>();
+        if native.len() != exposed.len() {
+            return Err(upstream());
+        }
+        for (part, tool) in native.into_iter().zip(exposed) {
+            if part.get("thoughtSignature").is_some() || part.get("thought_signature").is_some() {
+                replay.0.record_upstream(replay.1, part, tool)?;
+            }
+        }
+        Ok(result)
+    }
+
     pub fn stream<'a, E: std::error::Error + Send + 'static>(
         &self,
         raw: impl Stream<Item = Result<bytes::Bytes, E>> + Send + 'a,
@@ -184,6 +279,66 @@ impl ClaudeGeminiBridge {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn scoped_json_signature_roundtrip_only_original_scope() {
+        use super::super::relay_signature_store::{ReplayPrincipal, ReplayRoute, SignatureLimits};
+        use std::time::Duration;
+        let scope = |owner| {
+            ReplayScope::new(
+                ReplayPrincipal {
+                    owner,
+                    key_id: "key",
+                },
+                ReplayRoute {
+                    channel_id: "channel",
+                    upstream_model: "gemini-3-flash",
+                    endpoint: "https://fixture.invalid",
+                    credential_revision: "epoch1",
+                },
+                "session",
+            )
+            .unwrap()
+        };
+        let store = GeminiSignatureStore::new(SignatureLimits {
+            ttl: Duration::from_secs(60),
+            max_entries: 16,
+            max_bytes: 4096,
+            max_signature_bytes: 1024,
+        })
+        .unwrap();
+        let mut req = json!({"model":"alias","max_tokens":512,"messages":[{"role":"user","content":"read"}],
+            "tools":[{"name":"read","input_schema":{"type":"object"}}]});
+        let (_, bridge) = ClaudeGeminiBridge::prepare(&req, "gemini-3-flash").unwrap();
+        let raw = json!({"responseId":"fixture","modelVersion":"gemini-3-flash","candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[
+            {"functionCall":{"name":"read","args":{"path":"fixture.txt"}},"thoughtSignature":"vendor-fixture-signature"}
+        ]}}]});
+        let result = bridge
+            .finish_json_scoped(raw, (&store, scope("alice")))
+            .unwrap();
+        let id = result["content"][0]["id"].clone();
+        req["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":result["content"]}),
+            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":"result"}]})
+        ]);
+        assert!(ClaudeGeminiBridge::prepare(&req, "gemini-3-flash").is_err());
+        assert!(
+            ClaudeGeminiBridge::prepare_scoped(&req, "gemini-3-flash", (&store, scope("bob")))
+                .is_err()
+        );
+        let (native, _) =
+            ClaudeGeminiBridge::prepare_scoped(&req, "gemini-3-flash", (&store, scope("alice")))
+                .unwrap();
+        assert_eq!(
+            native["contents"][1]["parts"][0]["thoughtSignature"],
+            "vendor-fixture-signature"
+        );
+        req["messages"][1]["content"][0]["input"]["path"] = "tampered.txt".into();
+        assert!(
+            ClaudeGeminiBridge::prepare_scoped(&req, "gemini-3-flash", (&store, scope("alice")))
+                .is_err()
+        );
+    }
+
     #[test]
     fn measured_usage_does_not_double_count_cache_or_invent_zero() {
         let v = json!({"usageMetadata":{"promptTokenCount":"20","totalTokenCount":"28","cachedContentTokenCount":"5"}});

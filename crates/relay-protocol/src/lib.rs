@@ -22,3 +22,7 @@ pub use cc_switch_vendor::{CodexAnthropicBridge, CodexAnthropicStream};
 pub use cc_switch_vendor::{ClaudeResponsesBridge, ClaudeResponsesStream};
 
 pub use cc_switch_vendor::ClaudeGeminiBridge;
+
+pub use cc_switch_vendor::{
+    GeminiSignatureStore, ReplayPrincipal, ReplayRoute, ReplayScope, SignatureLimits,
+};
