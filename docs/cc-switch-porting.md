@@ -61,3 +61,9 @@ MIT 许可与版权：third_party/cc-switch/LICENSE。参考源码位于 ~/code/
 - Dedicated worktree: ~/code/lilyco-relay-cc-port, feat/cc-switch-full-port, based on 653b0f0. Original worktree and untracked deploy/moss/ preserved.
 - Vendored transform_codex_anthropic.rs and streaming_codex_anthropic.rs at the pinned CC Switch revision; retained upstream tests. Extracted model-capability helpers from thinking_optimizer.rs and tool input sanitizers from transform_responses.rs. Adapted imports and the local error enum, without a Tauri runtime.
 - Restored the two deferred cross-protocol namespace regression tests, both passed. Protocol suite: 393 passed. Full reverse converter and HTTP routing remain separate tasks. No native signature or encrypted-state replay is enabled at the public Relay boundary merely by importing these pure modules.
+
+## Codex / Anthropic conversion core, stage 2
+
+- Imported complete CC Switch transform_responses.rs, streaming_responses.rs, reasoning_bridge.rs and their original test modules. Replaced the stage-1 sanitizer-only extraction with the complete reverse converter. Copied the pure attribution-header, reasoning effort and schema helpers from transform.rs; adjusted crate paths and futures imports only. No new dependencies.
+- Protocol suite: 623 tests passed (230 more than stage 1), including both directions of conversion, tool replay, SSE, reasoning and cache usage mapping.
+- Server-side routing, per-tenant scope, strict stateless wire validation and actual native provider billing must be checked before public enablement. The vendored reasoning bridge can encode replay data, not generate a real vendor signature; do not claim native encrypted-thinking support. No changes to production or dev deployment in this stage.
