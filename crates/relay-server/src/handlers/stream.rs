@@ -60,6 +60,12 @@ impl BillingGuard {
         self.billing.as_ref().map(|b|relay_protocol::ReplayPrincipal{owner:&b.hold.username,key_id:&b.hold.key_id})
     }
 
+    pub(super) fn set_resolved_model(&mut self, model_id: String) {
+        if let Some(billing) = self.billing.as_mut() {
+            billing.model_id = model_id;
+        }
+    }
+
     pub(super) fn set_outcome(&mut self, outcome: RequestOutcome) {
         self.observation.metrics.outcome = outcome;
     }

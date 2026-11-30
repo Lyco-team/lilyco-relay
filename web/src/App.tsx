@@ -404,6 +404,7 @@ export function App() {
             <TokensPanel
               jwt={jwt}
               me={me}
+              models={models}
               activeSecret={activeSecret}
               onSecretIssued={setActiveSecret}
               onRefresh={refreshAll}

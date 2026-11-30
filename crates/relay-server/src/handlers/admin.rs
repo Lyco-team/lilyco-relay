@@ -190,6 +190,29 @@ pub async fn api_usage_logs(State(st): State<AppState>, headers: HeaderMap) -> R
     }
 }
 
+/// Set the ordered free-only fallback policy for a user's own active API key.
+pub async fn api_set_key_fallback(
+    State(st): State<AppState>,
+    Path(key_id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<relay_core::KeyFallbackReq>,
+) -> Response {
+    let uname = match resolve_portal_user(&st, &headers).await {
+        Ok(u) => u,
+        Err(e) => return st.err_response(&headers, e),
+    };
+    if let Err(e) = req.validate() {
+        return st.err_response(&headers, e);
+    }
+    if req.models.iter().any(|id| !st.router.find_model(id).is_some_and(|model| model.is_free_fallback_candidate())) {
+        return st.err_response(&headers, RelayError::InvalidInput("fallback model must be an available zero-rate free alias".into()));
+    }
+    match st.ledger.set_key_fallback(&uname, &key_id, &req).await {
+        Ok(()) => Json(json!({"ok": true, "fallback_models": req.models})).into_response(),
+        Err(e) => st.err_response(&headers, e),
+    }
+}
+
 pub async fn api_revoke_key(
     State(st): State<AppState>,
     headers: HeaderMap,

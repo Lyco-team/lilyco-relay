@@ -609,6 +609,30 @@ pub struct AsyncTaskRecord {
     pub result: AsyncTaskResult,
 }
 
+/// Explicit, ordered opt-in list for free-model failover. Empty disables it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyFallbackReq {
+    pub models: Vec<String>,
+}
+
+impl KeyFallbackReq {
+    pub fn validate(&self) -> Result<(), RelayError> {
+        if self.models.len() > 3 {
+            return Err(RelayError::InvalidInput("at most three fallback models".into()));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for model in &self.models {
+            if !model.starts_with("free:") || model.len() <= 5 || model.len() > 128
+                || model.contains(',') || model.chars().any(char::is_whitespace)
+                || !seen.insert(model) {
+                return Err(RelayError::InvalidInput("fallback models must be distinct free model IDs".into()));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// User / Admin API key update payload (4 fields, Rule of 4, deny_unknown_fields).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]

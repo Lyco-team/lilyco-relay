@@ -51,6 +51,7 @@ export interface ApiKeyItem {
   username: string;
   quota_limit: number;
   used_credits: number;
+  fallback_models?: string[];
 }
 
 export interface UsageItem {
@@ -298,6 +299,14 @@ export async function issueApiKey(
       }),
     }),
   );
+}
+
+export async function updateKeyFallback(jwt: string, keyId: string, models: string[]): Promise<void> {
+  await parseJson(await fetch(`${API_BASE}/api/v1/keys/${encodeURIComponent(keyId)}/fallback`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${jwt}` },
+    body: JSON.stringify({ models }),
+  }));
 }
 
 export async function revokeApiKey(jwt: string, keyId: string): Promise<void> {

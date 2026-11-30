@@ -127,6 +127,7 @@ fn admin_routes(web_dir: String) -> Router<AppState> {
         .route("/api/v1/tasks/{id}", get(handlers::api_get_task))
         .route("/api/v1/keys", post(handlers::api_issue_key))
         .route("/api/v1/keys/{id}", put(handlers_compat::api_update_key))
+        .route("/api/v1/keys/{id}/fallback", put(handlers::api_set_key_fallback))
         .route("/api/v1/keys/revoke", post(handlers::api_revoke_key))
         .route("/api/v1/redeem", post(handlers::api_redeem))
         .route("/api/v1/affiliate/bind", post(handlers::api_bind_affiliate))
