@@ -1,3 +1,4 @@
+import { fmtInt } from "../ccSwitchUsageFormat";
 import {
   Activity,
   BarChart3,
@@ -8,7 +9,7 @@ import {
   Wallet,
   ArrowRight,
 } from "lucide-react";
-import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { UsageOverviewChart } from "./UsageOverviewChart";
 import type { DashboardStatsResp, HealthResp, MeResp, UserRole } from "../api";
 
 interface Props {
@@ -100,7 +101,7 @@ export function DashboardPanel({ me, health, stats, onNavigate, onOpenAuth }: Pr
             <Wallet size={16} color="var(--primary)" />
           </div>
           <div className="kpi-value">
-            {authed ? (wallet?.paid_credits ?? 0).toLocaleString() : "—"}
+            {authed ? fmtInt(wallet?.paid_credits ?? 0) : "—"}
           </div>
           <div className="kpi-sub">
             {authed
@@ -128,11 +129,11 @@ export function DashboardPanel({ me, health, stats, onNavigate, onOpenAuth }: Pr
             <Activity size={16} color="var(--warning)" />
           </div>
           <div className="kpi-value">
-            {stats ? stats.stats.total_requests.toLocaleString() : "0"}
+            {stats ? fmtInt(stats.stats.total_requests) : "0"}
           </div>
           <div className="kpi-sub">
             {stats
-              ? `总 Tokens: ${(stats.stats.total_prompt_tokens + stats.stats.total_completion_tokens).toLocaleString()} · 扣费 ${stats.stats.total_credits_charged}`
+              ? `总 Tokens: ${fmtInt(stats.stats.total_prompt_tokens + stats.stats.total_completion_tokens)} · 扣费 ${stats.stats.total_credits_charged}`
               : "支持 OpenAI & Claude Code 双协议"}
           </div>
         </div>
@@ -165,31 +166,13 @@ export function DashboardPanel({ me, health, stats, onNavigate, onOpenAuth }: Pr
         <div className="card">
           <div className="card-header">
             <h3 className="card-title">
-              <BarChart3 size={17} color="var(--primary)" /> 最近调用 Token 分布（Recharts 实时统计）
+              <BarChart3 size={17} color="var(--primary)" /> 最近调用 · 模型用量
             </h3>
             <button className="btn btn-sm" onClick={() => onNavigate("logs")}>
               查看完整调用日志
             </button>
           </div>
-          <div style={{ width: "100%", height: 220 }}>
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart
-                data={me.usage.slice(0, 10).map((u, i) => ({
-                  name: `${u.model.slice(0, 14)} #${i + 1}`,
-                  Prompt: u.prompt_tokens,
-                  Completion: u.completion_tokens,
-                }))}
-                margin={{ top: 8, right: 16, left: 0, bottom: 0 }}
-              >
-                <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
-                <XAxis dataKey="name" tick={{ fontSize: 11, fill: "var(--text-muted)" }} />
-                <YAxis tick={{ fontSize: 11, fill: "var(--text-muted)" }} />
-                <Tooltip />
-                <Bar dataKey="Prompt" fill="#6366f1" radius={[4, 4, 0, 0]} />
-                <Bar dataKey="Completion" fill="#10b981" radius={[4, 4, 0, 0]} />
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
+          <UsageOverviewChart usage={me.usage} />
         </div>
       )}
 

@@ -149,6 +149,30 @@ pub async fn api_issue_key(
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageRange { pub days: Option<u32> }
+
+pub async fn api_usage_analytics(State(st): State<AppState>, headers: HeaderMap,
+    axum::extract::Query(range): axum::extract::Query<UsageRange>) -> Response {
+    let owner = if verify_admin_access(&st,&headers).await.is_ok() { None } else {
+        match resolve_portal_user(&st,&headers).await {
+            Ok(u) => Some(u), Err(e) => return st.err_response(&headers,e),
+        }
+    };
+    match st.ledger.usage_analytics(owner.as_deref(),range.days.unwrap_or(30)).await {
+        Ok(data) => Json(data).into_response(), Err(e) => st.err_response(&headers,e),
+    }
+}
+
+pub async fn api_admin_usage_cost(State(st): State<AppState>, headers: HeaderMap,
+    axum::extract::Query(range): axum::extract::Query<UsageRange>) -> Response {
+    if let Err(e) = verify_admin_access(&st,&headers).await { return st.err_response(&headers,e); }
+    match st.ledger.admin_usage_cost(range.days.unwrap_or(30)).await {
+        Ok(data) => Json(data).into_response(), Err(e) => st.err_response(&headers,e),
+    }
+}
+
 pub async fn api_usage_logs(State(st): State<AppState>, headers: HeaderMap) -> Response {
     if verify_admin_access(&st, &headers).await.is_ok() {
         return match st.ledger.list_usage_logs(None, 50).await {

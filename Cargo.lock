@@ -2127,6 +2127,7 @@ dependencies = [
  "dashmap",
  "futures-util",
  "relay-core",
+ "relay-protocol",
  "reqwest",
  "ring",
  "sea-query",
@@ -2135,6 +2136,23 @@ dependencies = [
  "serde_json",
  "tokio",
  "turso",
+]
+
+[[package]]
+name = "relay-protocol"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "log",
+ "relay-core",
+ "ring",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -2165,6 +2183,7 @@ dependencies = [
  "futures-util",
  "relay-core",
  "relay-engine",
+ "relay-protocol",
  "relay-risk",
  "reqwest",
  "serde",

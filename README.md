@@ -12,10 +12,11 @@
 ## 快速运行与测试
 ```bash
 # 运行全工作区单元测试 + 端到端风控/双协议集成测试
-cargo test --workspace
+./scripts/test-workspace.sh
 
 # 启动网关（读取 config/gateway.toml 与 config/models.toml）
-RELAY_ADMIN_KEY=your_secret GEMINI_API_KEY=... OPENROUTER_API_KEY=... cargo run -p relay-server
+YSM_ENGINE_DIR=../ysm-web/engine RELAY_ADMIN_KEY=your_secret GEMINI_API_KEY=... OPENROUTER_API_KEY=... cargo run -p relay-server
+
 
 # 启动独立现代前端
 cd web && npm install && npm run dev

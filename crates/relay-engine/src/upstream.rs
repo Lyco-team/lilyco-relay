@@ -12,7 +12,7 @@ use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 
 use crate::gemini_adapter;
-use crate::ledger::LiveChannel;
+use crate::ledger::{LiveChannel, RouteIdentity, RequestMetrics, RequestOutcome, RequestTiming, UsageObservation};
 use crate::vertex_auth::VertexAuth;
 
 fn global_vertex_auth() -> &'static VertexAuth {
@@ -26,36 +26,44 @@ fn db_vertex_auth(pool: &[LiveChannel]) -> Option<VertexAuth> {
         .and_then(|c| VertexAuth::from_json_str(c.api_key.expose_secret()).ok())
 }
 
+/// Sanitized assistant output returned by an OpenAI-compatible upstream.
+#[derive(Debug, Clone, Serialize)]
+pub struct AssistantOutput {
+    pub text: String,
+    pub tool_calls: Vec<relay_core::ChatToolCall>,
+    pub finish_reason: Option<String>,
+}
+
 /// Sanitized upstream completion reply (4 fields, Rule of 4).
 #[derive(Debug, Clone, Serialize)]
 pub struct UpstreamReply {
     pub id: String,
     pub model: String,
-    pub content: String,
+    pub output: AssistantOutput,
     pub usage: TokenUsage,
+    #[serde(skip)]
+    pub metrics: RequestMetrics,
 }
 
 #[derive(Deserialize)]
 struct OpenAiChoiceMsg {
+    #[serde(default)]
     content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<relay_core::ChatToolCall>,
 }
 
 #[derive(Deserialize)]
 struct OpenAiChoice {
     message: OpenAiChoiceMsg,
-}
-
-#[derive(Deserialize)]
-struct OpenAiUsage {
-    prompt_tokens: Option<u64>,
-    completion_tokens: Option<u64>,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct OpenAiResp {
     id: Option<String>,
     choices: Option<Vec<OpenAiChoice>>,
-    usage: Option<OpenAiUsage>,
 }
 
 /// Lock-free runtime state maps (4 fields, Rule of 4).
@@ -182,6 +190,36 @@ impl UpstreamRouter {
             return stripped.to_string();
         }
         m.to_string()
+    }
+
+    fn chat_payload(
+        ch: &ChannelConfig,
+        model: &ModelConfig,
+        req: &ChatReq,
+        stream: bool,
+    ) -> Result<serde_json::Value, RelayError> {
+        let mut body = serde_json::to_value(req)
+            .map_err(|_| RelayError::InvalidInput("chat request serialization failed".into()))?;
+        let Some(object) = body.as_object_mut() else {
+            return Err(RelayError::InvalidInput(
+                "chat request must serialize as an object".into(),
+            ));
+        };
+        object.insert(
+            "model".into(),
+            serde_json::json!(Self::resolve_upstream_model(ch, model)),
+        );
+        object.insert("stream".into(), serde_json::json!(stream));
+        if stream {
+            object.insert(
+                "stream_options".into(),
+                serde_json::json!({ "include_usage": true }),
+            );
+        } else {
+            object.remove("stream_options");
+        }
+        crate::reasoning::apply(&mut body, ch, model, req.reasoning_effort.as_ref());
+        Ok(body)
     }
 
     pub fn catalog(&self) -> &ModelsCatalog {
@@ -495,23 +533,14 @@ impl UpstreamRouter {
         api_key: &str,
     ) -> Result<reqwest::Response, RelayError> {
         let url = format!("{}/chat/completions", ch.base_url.trim_end_matches('/'));
-        let upstream_model = Self::resolve_upstream_model(ch, model);
-        let mut body = serde_json::json!({
-            "model": upstream_model,
-            "messages": req.messages,
-            "stream": true,
-            "stream_options": { "include_usage": true }
-        });
-        if let Some(mt) = req.max_tokens {
-            body["max_tokens"] = serde_json::json!(mt);
-        }
+        let body = Self::chat_payload(ch, model, req, true)?;
         let mut builder = self.client.post(&url).bearer_auth(api_key).json(&body);
         if ch.provider == "openrouter" {
             builder = builder
                 .header("HTTP-Referer", "https://dev.lain42.top")
                 .header("X-Title", "Lilyco Relay");
         }
-        let resp = builder.send().await.map_err(|_| {
+        let mut resp = builder.send().await.map_err(|_| {
             self.trip_cooldown(&ch.id, 30);
             RelayError::UpstreamFailed(format!("upstream {} stream connect timeout", ch.id))
         })?;
@@ -522,6 +551,7 @@ impl UpstreamRouter {
             }
             return Err(RelayError::UpstreamFailed(format!("upstream {} stream HTTP {}", ch.id, status.as_u16())));
         }
+        resp.extensions_mut().insert(RouteIdentity { provider: ch.provider.clone(), channel_id: ch.id.clone() });
         Ok(resp)
     }
 
@@ -554,13 +584,9 @@ impl UpstreamRouter {
         req: &ChatReq,
         api_key: &str,
     ) -> Result<UpstreamReply, RelayError> {
+        let started = std::time::Instant::now();
         let url = format!("{}/chat/completions", ch.base_url.trim_end_matches('/'));
-        let payload = ChatReq {
-            model: Self::resolve_upstream_model(ch, model),
-            messages: req.messages.clone(),
-            stream: false,
-            max_tokens: req.max_tokens,
-        };
+        let payload = Self::chat_payload(ch, model, req, false)?;
         let mut builder = self
             .client
             .post(&url)
@@ -591,30 +617,45 @@ impl UpstreamRouter {
                 status.as_u16()
             )));
         }
-        let parsed: OpenAiResp = resp
-            .json()
-            .await
+        let raw: serde_json::Value = resp.json().await
             .map_err(|_| RelayError::UpstreamFailed("invalid upstream json".into()))?;
-        let content = parsed
-            .choices
-            .and_then(|mut c| c.pop())
-            .and_then(|c| c.message.content)
+        let normalized = relay_protocol::cc_switch::unwrap_chat_completion_envelope(raw);
+        let reported_usage = relay_protocol::cc_switch::parse_usage(&normalized);
+        let observed = UsageObservation::from_response(&normalized, Some(&ch.provider));
+        let parsed: OpenAiResp = serde_json::from_value(normalized)
+            .map_err(|_| RelayError::UpstreamFailed("invalid upstream chat response".into()))?;
+        let choice = parsed.choices.and_then(|mut choices| choices.pop());
+        let text = choice
+            .as_ref()
+            .and_then(|choice| choice.message.content.clone())
             .unwrap_or_default();
-        let usage = parsed.usage.map_or_else(
+        let tool_calls = choice
+            .as_ref()
+            .map(|choice| choice.message.tool_calls.clone())
+            .unwrap_or_default();
+        let finish_reason = choice.and_then(|choice| choice.finish_reason);
+        for call in &tool_calls {
+            call.validate().map_err(|_| RelayError::UpstreamFailed("upstream returned invalid tool call".into()))?;
+        }
+        if text.is_empty() && tool_calls.is_empty() {
+            return Err(RelayError::UpstreamFailed("upstream returned neither text nor tool calls".into()));
+        }
+        let completion_chars = text.len()
+            + tool_calls.iter().map(|call| call.function.arguments.len()).sum::<usize>();
+        let usage = reported_usage.map_or_else(
             || TokenUsage {
                 prompt_tokens: req.estimate_prompt_tokens(),
-                completion_tokens: (content.len() / 3).max(1) as u64,
+                completion_tokens: (completion_chars / 3).max(1) as u64,
             },
-            |u| TokenUsage {
-                prompt_tokens: u.prompt_tokens.unwrap_or_else(|| req.estimate_prompt_tokens()),
-                completion_tokens: u.completion_tokens.unwrap_or(1),
-            },
+            |u| u.billing_usage(),
         );
         Ok(UpstreamReply {
             id: parsed.id.unwrap_or_else(|| format!("chatcmpl-l42-{}", now_unix())),
             model: model.id.clone(),
-            content,
+            output: AssistantOutput { text, tool_calls, finish_reason },
             usage,
+            metrics: RequestMetrics { route: Some(RouteIdentity { provider: ch.provider.clone(), channel_id: ch.id.clone() }), usage: observed,
+                timing: RequestTiming { latency_ms: Some(started.elapsed().as_millis() as u64), first_token_ms: None }, outcome: RequestOutcome::Success },
         })
     }
 
@@ -744,6 +785,66 @@ impl UpstreamRouter {
             }
         }
         Err(last_err.unwrap_or_else(|| RelayError::UpstreamFailed("no live upstream channel".into())))
+    }
+
+    /// Responses native or explicit Chat-only channel. Do not retry potentially accepted requests.
+    pub async fn open_responses_request(
+        &self,
+        model: &ModelConfig,
+        body: &serde_json::Value,
+        pool: &[LiveChannel],
+    ) -> Result<reqwest::Response, RelayError> {
+        if pool.is_empty() {
+            let ch = self.catalog.find_channel(&model.channel_id)
+                .ok_or_else(|| RelayError::ModelNotFound("Responses channel not configured".into()))?;
+            if self.is_cooled(&ch.id) || !ch.enabled {
+                return Err(RelayError::UpstreamFailed("Responses channel unavailable".into()));
+            }
+            let key = std::env::var(&ch.api_key_env).ok().filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| RelayError::UpstreamFailed("Responses channel credential unavailable".into()))?;
+            let mut payload = body.clone();
+            payload["model"] = serde_json::json!(Self::resolve_upstream_model(ch,model));
+            let mut response = self.send_responses_request((&ch.base_url,&key,&ch.provider),&payload).await?;
+            response.extensions_mut().insert(RouteIdentity { provider: ch.provider.clone(), channel_id: ch.id.clone() });
+            return Ok(response);
+        }
+        for ch in pool {
+            if self.is_cooled(&ch.id) || !self.try_consume_channel_quota(ch) { continue; }
+            let effective = apply_channel_mapping(ch, model);
+            let mut payload = body.clone();
+            payload["model"] = serde_json::json!(effective.upstream_model);
+            let mut response = self.send_responses_request((&ch.base_url,ch.api_key.expose_secret(),&ch.provider),&payload).await?;
+            response.extensions_mut().insert(RouteIdentity { provider: ch.provider.clone(), channel_id: ch.id.clone() });
+            return Ok(response);
+        }
+        Err(RelayError::UpstreamFailed("no live Responses channel".into()))
+    }
+
+    async fn send_responses_request(
+        &self,
+        route: (&str, &str, &str),
+        payload: &serde_json::Value,
+    ) -> Result<reqwest::Response, RelayError> {
+        let (base_url,key,provider)=route;
+        let (path,body,bridge)=if matches!(provider,"openai_chat" | "gemini_openai") {
+            let upstream_model=payload["model"].as_str()
+                .ok_or_else(||RelayError::InvalidInput("missing upstream model".into()))?;
+            let (body,bridge)=relay_protocol::CodexChatBridge::prepare(payload,upstream_model)?;
+            ("chat/completions",body,Some(bridge))
+        } else {("responses",payload.clone(),None)};
+        let url = format!("{}/{}", base_url.trim_end_matches('/'),path);
+        let mut response = self.client.post(url).bearer_auth(key)
+            .json(&body).send().await
+            .map_err(|_| RelayError::UpstreamFailed("responses upstream connection failed".into()))?;
+        if !response.status().is_success() {
+            return Err(RelayError::UpstreamFailed(format!("responses upstream HTTP {}",response.status().as_u16())));
+        }
+        if payload["stream"]==true && !response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("text/event-stream")) {
+            return Err(RelayError::UpstreamFailed("responses upstream did not return SSE".into()));
+        }
+        if let Some(bridge)=bridge {response.extensions_mut().insert(bridge);}
+        Ok(response)
     }
 
     /// Dispatch native Gemini TTS (`/v1/audio/speech`) across live Gemini channel pool.

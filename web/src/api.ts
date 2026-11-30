@@ -507,6 +507,35 @@ export async function adminDeleteChannel(jwt: string, adminKey: string, id: stri
   );
 }
 
+export interface UsageGroup {
+  label: string; requests: number; input: number; output: number; credits: number;
+  cache_read: number | null; cache_write: number | null; measured: number; successful: number;
+  failed: number; incomplete: number; cancelled: number; reported_usage: number;
+  avg_latency_ms: number | null; avg_first_token_ms: number | null; avg_tokens_per_second: number | null;
+}
+export interface UsageDiagnostic {
+  id: string; model: string; created_at: number; input: number; output: number; credits: number;
+  outcome: string; provider: string; cache_read: number | null; cache_write: number | null;
+  latency_ms: number | null; first_token_ms: number | null; reported_usage: boolean | null;
+}
+export interface UsageAnalytics {
+  scope: "own" | "all"; days: number; start_day: number; end_day: number;
+  summary: UsageGroup; trend: UsageGroup[]; models: UsageGroup[];
+  providers: UsageGroup[]; channels: UsageGroup[]; logs: UsageDiagnostic[];
+}
+export interface UsageCost {
+  requests: number; cost_reported_requests: number; reported_cost_usd_micros: number | null; credits: number;
+}
+export async function fetchUsageAnalytics(jwt: string, adminKey: string, days: number): Promise<UsageAnalytics> {
+  return parseJson(await fetch(API_BASE+"/api/v1/usage/analytics?days="+days, {headers:adminHeaders(jwt,adminKey),cache:"no-store"}));
+}
+export async function fetchAdminUsageCost(jwt: string, adminKey: string, days: number): Promise<UsageCost> {
+  return parseJson(await fetch(API_BASE+"/api/v1/admin/usage/cost?days="+days, {headers:adminHeaders(jwt,adminKey),cache:"no-store"}));
+}
+export async function adminProbeAllChannels(jwt: string, adminKey: string): Promise<{results: (ChannelProbeResp & {id:string;provider:string})[]}> {
+  return parseJson(await fetch(API_BASE+"/api/v1/admin/channels/probe-all",{method:"POST",headers:adminHeaders(jwt,adminKey)}));
+}
+
 export interface ChannelProbeResp {
   ok: boolean;
   latency_ms: number;

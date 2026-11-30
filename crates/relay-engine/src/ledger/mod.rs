@@ -1,4 +1,6 @@
+mod analytics;
 mod channels;
+pub use analytics::{RequestMetrics, RouteIdentity, UsageObservation, RequestTiming, RequestOutcome};
 mod ops;
 mod wallet;
 
@@ -179,6 +181,20 @@ impl RelayLedger {
                 status TEXT NOT NULL,
                 created_unix INTEGER NOT NULL
             )",
+            "CREATE TABLE IF NOT EXISTS relay_request_metrics (
+                id TEXT PRIMARY KEY,
+                provider TEXT,
+                channel_id TEXT,
+                outcome TEXT NOT NULL,
+                latency_ms INTEGER,
+                first_token_ms INTEGER,
+                cache_read INTEGER,
+                cache_write INTEGER,
+                cost_usd_micros INTEGER,
+                reported_usage INTEGER NOT NULL DEFAULT 0
+            )",
+            "CREATE INDEX IF NOT EXISTS relay_usage_by_owner_time ON relay_usage_logs(username, created_unix)",
+            "CREATE INDEX IF NOT EXISTS relay_usage_by_time ON relay_usage_logs(created_unix)",
             "CREATE TABLE IF NOT EXISTS relay_affiliate_logs (
                 order_id TEXT PRIMARY KEY,
                 referrer TEXT NOT NULL,
@@ -270,6 +286,36 @@ mod tests {
         AdminRoleUpdateReq, AsyncTaskMeta, BillingMode, ChannelUpsertReq, KeyIssueReq, KeyScope,
         KeyUpdateReq, ModelPricingOverride, ModelRateSpec, RedemptionCreateReq, UserRole,
     };
+
+    #[tokio::test]
+    async fn rapid_holds_have_distinct_receipts_and_usage_rows() {
+        let db = RelayLedger::open(":memory:").await.unwrap();
+        db.sync_portal_wallet("alice", 100).await.unwrap();
+        let (_, key) = db.issue_key("alice", &KeyIssueReq {
+            name: "rapid".into(),
+            quota_limit: 100,
+            rpm_limit: 60,
+            scope: KeyScope {
+                allowed_models: vec!["model".into()],
+                allowed_ips: String::new(),
+                expired_unix: 0,
+                group_name: "default".into(),
+            },
+        }).await.unwrap();
+        let first = db.pre_hold_paid(&key, 1).await.unwrap();
+        let second = db.pre_hold_paid(&key, 1).await.unwrap();
+        assert_ne!(first.hold_id, second.hold_id);
+        let usage = relay_core::TokenUsage { prompt_tokens: 12, completion_tokens: 8 };
+        db.settle_hold(&first, "model", usage, 1).await.unwrap();
+        db.settle_hold(&second, "model", usage, 1).await.unwrap();
+        // Replaying settlement or refund after settlement cannot mutate the wallet again.
+        db.settle_hold(&first, "model", usage, 1).await.unwrap();
+        db.refund_hold(&second, "model").await.unwrap();
+        assert_eq!(db.get_wallet("alice").await.unwrap().paid_credits, 98);
+        let stats = db.dashboard_stats().await.unwrap();
+        assert_eq!(stats.total_requests, 2);
+        assert_eq!(stats.total_credits_charged, 2);
+    }
 
     #[tokio::test]
     async fn rbac_roles_key_quotas_and_usage_logs_work() {

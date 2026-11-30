@@ -121,6 +121,8 @@ fn admin_routes(web_dir: String) -> Router<AppState> {
         .route("/api/v1/dashboard/stats", get(handlers::api_dashboard_stats))
         .route("/api/v1/dashboard/breakdown", get(handlers_compat::api_dashboard_breakdown))
         .route("/api/v1/logs", get(handlers::api_usage_logs))
+        .route("/api/v1/usage/analytics", get(handlers::api_usage_analytics))
+        .route("/api/v1/admin/usage/cost", get(handlers::api_admin_usage_cost))
         .route("/api/v1/tasks", get(handlers::api_list_tasks))
         .route("/api/v1/tasks/{id}", get(handlers::api_get_task))
         .route("/api/v1/keys", post(handlers::api_issue_key))

@@ -340,16 +340,23 @@ async fn run_ysm_llm_stage(
             relay_core::ChatMessage {
                 role: "system".into(),
                 content: system_prompt.into(),
+                name: None,
+                tool_call_id: None,
+                tool_calls: Vec::new(),
             },
             relay_core::ChatMessage {
                 role: "user".into(),
                 content: make_ysm_user_content(text, images),
+                name: None,
+                tool_call_id: None,
+                tool_calls: Vec::new(),
             },
         ],
         stream: false,
         max_tokens: Some(4096),
+        ..ChatReq::default()
     };
-    let first = execute_chat_pipeline(st, ctx, &chat, |reply| async move { Ok(reply.content) }).await;
+    let first = execute_chat_pipeline(st, ctx, &chat, |reply| async move { Ok(reply.output.text) }).await;
     if first.is_ok() || images.is_empty() {
         return first;
     }
@@ -360,16 +367,23 @@ async fn run_ysm_llm_stage(
             relay_core::ChatMessage {
                 role: "system".into(),
                 content: system_prompt.into(),
+                name: None,
+                tool_call_id: None,
+                tool_calls: Vec::new(),
             },
             relay_core::ChatMessage {
                 role: "user".into(),
                 content: relay_core::ChatContent::Text(text.to_string()),
+                name: None,
+                tool_call_id: None,
+                tool_calls: Vec::new(),
             },
         ],
         stream: false,
         max_tokens: Some(4096),
+        ..ChatReq::default()
     };
-    execute_chat_pipeline(st, ctx, &fallback, |reply| async move { Ok(reply.content) }).await
+    execute_chat_pipeline(st, ctx, &fallback, |reply| async move { Ok(reply.output.text) }).await
 }
 
 async fn run_ysm_compile_stage(
@@ -386,20 +400,27 @@ async fn run_ysm_compile_stage(
             relay_core::ChatMessage {
                 role: "system".into(),
                 content: system_prompt.into(),
+                name: None,
+                tool_call_id: None,
+                tool_calls: Vec::new(),
             },
             relay_core::ChatMessage {
                 role: "user".into(),
                 content: make_ysm_user_content(text, images),
+                name: None,
+                tool_call_id: None,
+                tool_calls: Vec::new(),
             },
         ],
         stream: false,
         max_tokens: Some(4096),
+        ..ChatReq::default()
     };
     let first = execute_chat_pipeline(st, ctx, &chat, |reply| async move {
-        let zip = ysm_web::package_design(&reply.content).await.map_err(|error| {
+        let zip = ysm_web::package_design(&reply.output.text).await.map_err(|error| {
             RelayError::UpstreamFailed(format!("model did not return a usable YSM design: {error}"))
         })?;
-        Ok((reply.content, zip))
+        Ok((reply.output.text, zip))
     })
     .await;
     if first.is_ok() || images.is_empty() {
@@ -411,20 +432,27 @@ async fn run_ysm_compile_stage(
             relay_core::ChatMessage {
                 role: "system".into(),
                 content: system_prompt.into(),
+                name: None,
+                tool_call_id: None,
+                tool_calls: Vec::new(),
             },
             relay_core::ChatMessage {
                 role: "user".into(),
                 content: relay_core::ChatContent::Text(text.to_string()),
+                name: None,
+                tool_call_id: None,
+                tool_calls: Vec::new(),
             },
         ],
         stream: false,
         max_tokens: Some(4096),
+        ..ChatReq::default()
     };
     execute_chat_pipeline(st, ctx, &fallback, |reply| async move {
-        let zip = ysm_web::package_design(&reply.content).await.map_err(|error| {
+        let zip = ysm_web::package_design(&reply.output.text).await.map_err(|error| {
             RelayError::UpstreamFailed(format!("model did not return a usable YSM design: {error}"))
         })?;
-        Ok((reply.content, zip))
+        Ok((reply.output.text, zip))
     })
     .await
 }

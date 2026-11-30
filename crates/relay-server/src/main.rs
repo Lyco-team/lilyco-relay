@@ -26,6 +26,7 @@ mod tests {
     use std::sync::Arc;
     use axum::Router;
     use axum::routing::post;
+    use axum::response::IntoResponse;
     use relay_core::config::{
         ChannelConfig, ModelConfig, RiskSection, SecuritySection, ServerSection, StorageSection,
     };
@@ -38,6 +39,93 @@ mod tests {
         let mock = Router::new().route(
             "/chat/completions",
             post(|axum::Json(request): axum::Json<serde_json::Value>| async move {
+                if request["messages"].as_array().is_some_and(|m|m.iter().any(|v|v["role"]=="user" && v["content"].to_string().contains("codex-cli-local-smoke"))) {
+                    assert_eq!(request["model"],"gemini-2.5-flash");
+                    assert!(request.get("client_metadata").is_none());
+                    assert!(request["tools"].as_array().is_some_and(|t|!t.is_empty()));
+                    let frames=[serde_json::json!({"id":"chatcmpl-fixture-cli","model":"gemini-2.5-flash","choices":[{"index":0,"delta":{"role":"assistant","content":"LOCAL_RELAY_OK"},"finish_reason":"stop"}]}),
+                        serde_json::json!({"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":4}})];
+                    let body=frames.iter().map(|v|format!("data: {v}\n\n")).collect::<String>()+"data: [DONE]\n\n";
+                    return ([("content-type","text/event-stream")],body).into_response();
+                }
+                if request["messages"].as_array().is_some_and(|m|m.iter().any(|v|v["content"]=="codex-gemini-fixture")) {
+                    assert_eq!(request["model"],"gemini-2.5-flash");
+                    assert_eq!(request["tools"][0]["function"]["name"],"fixture__read");
+                    assert!(request.get("include").is_none());
+                    let frames=[serde_json::json!({"id":"fixture","model":"gemini-2.5-flash","choices":[{"index":0,"delta":{"content":"OK"},"finish_reason":"stop"}]}),
+                        serde_json::json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":8}})];
+                    let body=frames.iter().map(|v|format!("data: {v}\n\n")).collect::<String>()+"data: [DONE]\n\n";
+                    return ([("content-type","text/event-stream")],body).into_response();
+                }
+                if request["messages"][0]["content"] == "structured-output-fixture" {
+                    assert_eq!(request["response_format"], serde_json::json!({
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": "anthropic_output",
+                            "strict": true,
+                            "schema": {
+                                "type": "object",
+                                "properties": {"value": {"type": "boolean"}},
+                                "required": ["value"],
+                                "additionalProperties": false
+                            }
+                        }
+                    }));
+                    return axum::Json(serde_json::json!({
+                        "id": "structured-fixture",
+                        "choices": [{"message": {"role": "assistant", "content": "{\"value\":true}"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 12, "completion_tokens": 8}
+                    })).into_response();
+                }
+                if request["stream"] == true {
+                    if request["model"].as_str().is_some_and(|model| model.starts_with("gpt-")) {
+                        assert_eq!(request["reasoning_effort"], "high");
+                    } else {
+                        assert!(request.get("reasoning_effort").is_none());
+                    }
+                    assert_eq!(request["stream_options"]["include_usage"], true);
+                    assert_eq!(request["tools"][0]["function"]["name"], "read_file");
+                    if request["messages"].as_array().unwrap().iter().any(|m| m["content"] == "disconnect") {
+                        let body = axum::body::Body::from_stream(async_stream::stream! {
+                            yield Ok::<_, std::convert::Infallible>("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n");
+                            std::future::pending::<()>().await;
+                        });
+                        return ([("content-type","text/event-stream")],body).into_response();
+                    }
+                    let mut frames = vec![
+                        serde_json::json!({"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_stream","type":"function","function":{"name":"read_file","arguments":"{\"path\":"}}]}}]}),
+                        serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"src/lib.rs\"}"}}]},"finish_reason":"tool_calls"}]}),
+                        serde_json::json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":8}}),
+                    ].into_iter().map(|frame| format!("data: {frame}\n\n")).collect::<Vec<_>>();
+                    if request["messages"][0]["content"] != "truncate" {
+                        frames.push("data: [DONE]\n\n".into());
+                    }
+                    return ([("content-type", "text/event-stream")], frames.concat()).into_response();
+                }
+                if request["tools"][0]["function"]["name"] == "read_file" {
+                    if request["model"].as_str().is_some_and(|model| model.starts_with("gpt-")) {
+                        assert_eq!(request["reasoning_effort"], "high");
+                    } else {
+                        assert!(request.get("reasoning_effort").is_none());
+                    }
+                    let is_result = request["messages"].as_array().unwrap().iter().any(|m| m["role"] == "tool");
+                    let message = if is_result {
+                        let result = request["messages"].as_array().unwrap().iter().find(|m| m["role"] == "tool").unwrap();
+                        assert_eq!(result["tool_call_id"], "call_mock_1");
+                        assert_eq!(result["content"], "fixture contents");
+                        serde_json::json!({"role":"assistant","content":"Read complete"})
+                    } else {
+                        serde_json::json!({"role":"assistant","content":null,"tool_calls":[{
+                            "id":"call_mock_1","type":"function",
+                            "function":{"name":"read_file","arguments":"{\"path\":\"src/lib.rs\"}"}
+                        }]})
+                    };
+                    return axum::Json(serde_json::json!({
+                        "id":"chatcmpl-tool-mock",
+                        "choices":[{"message":message,"finish_reason":if is_result {"stop"} else {"tool_calls"}}],
+                        "usage":{"prompt_tokens":12,"completion_tokens":8}
+                    })).into_response();
+                }
                 let content = if request["messages"][0]["content"] == ysm_web::DESIGN_PROMPT
                     && request["messages"][1]["content"] != "broken design"
                 {
@@ -55,9 +143,51 @@ mod tests {
                     "id": "chatcmpl-mock-1",
                     "choices": [{ "message": { "role": "assistant", "content": content } }],
                     "usage": { "prompt_tokens": 12, "completion_tokens": 8 }
-                }))
+                })).into_response()
             }),
         );
+        let mock = mock.route("/responses", post(|axum::Json(request): axum::Json<serde_json::Value>| async move {
+            assert_eq!(request["model"], "gemini-2.5-flash");
+            if request["stream"] != true {
+                return axum::Json(serde_json::json!({
+                    "id":"resp_mock","object":"response","status":"completed",
+                    "usage":{"input_tokens":12,"output_tokens":8},"output":[]
+                })).into_response();
+            }
+            if request["input"] == "late-tools" {
+                let added = serde_json::json!({"type":"function_call","id":"fc_1","name":"read_file","call_id":"call_1","arguments":""});
+                let empty = serde_json::json!({"type":"function_call","id":"fc_1","name":"","call_id":"","arguments":""});
+                let args = r#"{"path":"fixture.txt"}"#;
+                let frames = [
+                    serde_json::json!({"type":"response.created","sequence_number":0,"response":{"id":"resp_late","status":"in_progress"}}),
+                    serde_json::json!({"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":added}),
+                    serde_json::json!({"type":"response.function_call_arguments.done","sequence_number":2,"output_index":0,"item_id":"fc_1","name":"","arguments":""}),
+                    serde_json::json!({"type":"response.output_item.done","sequence_number":3,"output_index":0,"item":empty}),
+                    serde_json::json!({"type":"response.function_call_arguments.delta","sequence_number":4,"output_index":0,"item_id":"fc_1","delta":args}),
+                    serde_json::json!({"type":"response.completed","sequence_number":5,"response":{"id":"resp_late","status":"completed","output":[{"type":"function_call","id":"fc_1","name":"","call_id":"","arguments":args}],"usage":{"input_tokens":12,"output_tokens":8,"cost":0.01}}})
+                ];
+                let body = frames.iter().map(|v|format!("event: {}\ndata: {v}\n\n",v["type"].as_str().unwrap())).collect::<String>();
+                return ([("content-type","text/event-stream")],body).into_response();
+            }
+            let start = serde_json::json!({"type":"response.created","sequence_number":0,"response":{"id":"resp_mock","status":"in_progress"}});
+            let delta = serde_json::json!({"type":"response.output_text.delta","sequence_number":1,"item_id":"msg_mock","output_index":0,"content_index":0,"delta":"Hello"});
+            let start = format!("event: response.created\ndata: {start}\n\n");
+            let delta = format!("event: response.output_text.delta\ndata: {delta}\n\n");
+            if request["input"] == "disconnect" {
+                let body = axum::body::Body::from_stream(async_stream::stream! {
+                    yield Ok::<_,std::convert::Infallible>(start);
+                    yield Ok::<_,std::convert::Infallible>(delta);
+                    std::future::pending::<()>().await;
+                });
+                return ([("content-type","text/event-stream")],body).into_response();
+            }
+            let mut body = start + &delta;
+            if request["input"] != "truncate" {
+                let end = serde_json::json!({"type":"response.completed","sequence_number":2,"response":{"id":"resp_mock","status":"completed","usage":{"input_tokens":12,"output_tokens":8,"input_tokens_details":{"cached_tokens":5}}}});
+                body.push_str(&format!("event: response.completed\ndata: {end}\n\n"));
+            }
+            ([("content-type","text/event-stream")],body).into_response()
+        }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -66,11 +196,12 @@ mod tests {
         format!("http://{addr}")
     }
 
-    #[tokio::test]
-    async fn full_e2e_openai_anthropic_risk_and_zero_trust() {
-        let up_url = spawn_mock_upstream().await;
-        unsafe { std::env::set_var("TEST_UP_KEY", "upstream-secret-never-leaked"); }
+    async fn spawn_test_relay() -> (SocketAddr, RelayLedger, String) {
+        spawn_test_relay_with_provider("openai_compat","gemini-2.5-flash").await
+    }
 
+    async fn spawn_test_relay_with_provider(provider:&str,upstream_model:&str) -> (SocketAddr,RelayLedger,String) {
+        let up_url = spawn_mock_upstream().await;
         let cfg = GatewayConfig {
             server: ServerSection {
                 bind: "127.0.0.1:0".into(),
@@ -100,23 +231,42 @@ mod tests {
         let catalog = ModelsCatalog {
             channels: vec![ChannelConfig {
                 id: "mock-gemini".into(),
-                provider: "gemini_openai".into(),
-                base_url: up_url,
-                api_key_env: "TEST_UP_KEY".into(),
+                provider: provider.into(),
+                base_url: up_url.clone(),
+                api_key_env: "TEST_UP_KEY_UNUSED".into(),
                 weight: 100,
                 enabled: true,
             }],
             models: vec![ModelConfig {
                 id: "gemini-2.5-flash".into(),
                 channel_id: "mock-gemini".into(),
-                upstream_model: "gemini-2.5-flash".into(),
+                upstream_model: upstream_model.into(),
                 input_per_m: 10,
                 output_per_m: 40,
                 allow_free: false,
+                billing_mode: relay_core::BillingMode::Token,
+                unit_credits: 0,
             }],
         };
 
         let ledger = RelayLedger::open(":memory:").await.unwrap();
+        // Use an isolated DB-backed mock channel instead of mutating process-wide environment.
+        ledger.upsert_channel(&relay_core::ChannelUpsertReq {
+            id: "mock-gemini".into(),
+            provider: provider.into(),
+            endpoint: relay_core::ChannelEndpoint {
+                name: "mock".into(),
+                base_url: up_url,
+                api_key: "test-only-upstream".into(),
+                policy: Default::default(),
+            },
+            routing: relay_core::ChannelRouting {
+                models: vec!["gemini-2.5-flash".into()],
+                priority: 100,
+                weight: 100,
+                enabled: true,
+            },
+        }).await.unwrap();
         ledger.sync_portal_wallet("alice", 100).await.unwrap();
         let (api_key, _) = ledger
             .issue_key(
@@ -158,6 +308,373 @@ mod tests {
             .await;
         });
 
+        (addr, ledger, api_key)
+    }
+
+    #[tokio::test]
+    async fn claude_tool_roundtrip_preserves_ids_and_billing() {
+        let (addr, ledger, api_key) = spawn_test_relay().await;
+        let client = reqwest::Client::new();
+        let endpoint = format!("http://{addr}/v1/messages");
+        let mut request = serde_json::json!({
+            "model":"gemini-2.5-flash","max_tokens":1024,
+            "system":"Coding assistant","reasoning_effort":"high",
+            "metadata":{"user_id":"test"},
+            "tools":[{"name":"read_file","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}],
+            "messages":[{"role":"user","content":"read src/lib.rs"}]
+        });
+        let response = client.post(&endpoint).header("x-api-key",&api_key)
+            .json(&request).send().await.unwrap();
+        assert_eq!(response.status(),200);
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["stop_reason"],"tool_use");
+        assert_eq!(body["content"][0]["id"],"call_mock_1");
+        assert_eq!(body["content"][0]["input"]["path"],"src/lib.rs");
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,99);
+        request["messages"] = serde_json::json!([
+            {"role":"user","content":"read src/lib.rs"},
+            {"role":"assistant","content":body["content"]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_mock_1","content":"fixture contents"}]}
+        ]);
+        let response = client.post(&endpoint).header("x-api-key",&api_key)
+            .json(&request).send().await.unwrap();
+        assert_eq!(response.status(),200);
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["content"][0]["text"],"Read complete");
+        assert_eq!(body["stop_reason"],"end_turn");
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,98);
+        request["injected_field"] = serde_json::json!(true);
+        let response = client.post(&endpoint).header("x-api-key",&api_key)
+            .json(&request).send().await.unwrap();
+        assert!(response.status().is_client_error());
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,98);
+    }
+
+    #[tokio::test]
+    async fn openai_stream_tool_chunks_usage_and_truncation() {
+        let (addr, ledger, api_key) = spawn_test_relay().await;
+        let client = reqwest::Client::new();
+        let endpoint = format!("http://{addr}/v1/chat/completions");
+        let mut request = serde_json::json!({
+            "model":"gemini-2.5-flash","stream":true,"reasoning_effort":"high",
+            "stream_options":{"include_usage":true},
+            "tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}],
+            "messages":[{"role":"user","content":"read"}]
+        });
+        let response = client.post(&endpoint).bearer_auth(&api_key).json(&request).send().await.unwrap();
+        assert_eq!(response.status(),200);
+        assert!(response.headers()["content-type"].to_str().unwrap().starts_with("text/event-stream"));
+        let body = response.text().await.unwrap();
+        assert!(body.contains("call_stream"));
+        assert!(body.contains("tool_calls"));
+        assert!(body.contains("prompt_tokens"));
+        assert!(body.contains("[DONE]"));
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,99);
+        request["stream_options"]["include_usage"] = serde_json::json!(false);
+        let response = client.post(&endpoint).bearer_auth(&api_key).json(&request).send().await.unwrap();
+        assert_eq!(response.status(),200);
+        let body = response.text().await.unwrap();
+        assert!(body.contains("[DONE]"));
+        assert!(!body.contains("prompt_tokens"));
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,98);
+        request["messages"][0]["content"] = serde_json::json!("truncate");
+        let response = client.post(&endpoint).bearer_auth(&api_key).json(&request).send().await.unwrap();
+        assert_eq!(response.status(),200);
+        let body = response.text().await.unwrap();
+        assert!(body.contains("upstream stream ended before completion"));
+        assert!(!body.contains("[DONE]"));
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,97);
+        let stats = ledger.dashboard_stats().await.unwrap();
+        assert_eq!(stats.total_requests,3);
+        assert_eq!(stats.total_credits_charged,3);
+    }
+
+    #[tokio::test]
+    async fn anthropic_structured_output_reaches_chat_upstream() {
+        let (addr, ledger, key) =
+            spawn_test_relay_with_provider("gemini_openai", "gemini-2.5-flash").await;
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr}/v1/messages"))
+            .header("x-api-key", &key)
+            .json(&serde_json::json!({
+                "model": "gemini-2.5-flash",
+                "max_tokens": 128,
+                "messages": [{"role": "user", "content": "structured-output-fixture"}],
+                "output_config": {"format": {"type": "json_schema", "schema": {
+                    "type": "object",
+                    "properties": {"value": {"type": "boolean"}},
+                    "required": ["value"],
+                    "additionalProperties": false
+                }}}
+            }))
+            .send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        let result: serde_json::Value = response.json().await.unwrap();
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(text).unwrap(),
+            serde_json::json!({"value": true}));
+        assert_eq!(ledger.dashboard_stats().await.unwrap().total_requests, 1);
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits, 99);
+    }
+
+    #[tokio::test]
+    async fn anthropic_sse_tool_blocks_and_billing() {
+        let (addr, ledger, api_key) = spawn_test_relay().await;
+        let client = reqwest::Client::new();
+        let response = client.post(format!("http://{addr}/v1/messages"))
+            .header("x-api-key",&api_key)
+            .json(&serde_json::json!({
+                "model":"gemini-2.5-flash","max_tokens":512,"stream":true,
+                "reasoning_effort":"high",
+                "tools":[{"name":"read_file","input_schema":{"type":"object"}}],
+                "messages":[{"role":"user","content":"read"}]
+            })).send().await.unwrap();
+        assert_eq!(response.status(),200);
+        assert!(response.headers()["content-type"].to_str().unwrap().starts_with("text/event-stream"));
+        let body = response.text().await.unwrap();
+        let names = body.lines().filter_map(|s| s.strip_prefix("event: ")).collect::<Vec<_>>();
+        assert_eq!(names, ["message_start","content_block_start","content_block_delta","content_block_stop","message_delta","message_stop"]);
+        let values = body.lines().filter_map(|s| s.strip_prefix("data: "))
+            .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap()).collect::<Vec<_>>();
+        assert_eq!(values[1]["content_block"]["id"],"call_stream");
+        assert_eq!(values[2]["delta"]["partial_json"],r#"{"path":"src/lib.rs"}"#);
+        assert_eq!(values[4]["delta"]["stop_reason"],"tool_use");
+        assert_eq!(values[4]["usage"]["output_tokens"],8);
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,99);
+        assert_eq!(ledger.dashboard_stats().await.unwrap().total_requests,1);
+    }
+
+    #[tokio::test]
+    async fn disconnected_stream_settles_once() {
+        use futures_util::StreamExt;
+        let (addr, ledger, api_key) = spawn_test_relay().await;
+        let client = reqwest::Client::new();
+        let response = client.post(format!("http://{addr}/v1/chat/completions"))
+            .bearer_auth(&api_key)
+            .json(&serde_json::json!({
+                "model":"gemini-2.5-flash","stream":true,"reasoning_effort":"high",
+                "tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}],
+                "messages":[{"role":"user","content":"disconnect"}]
+            })).send().await.unwrap();
+        assert_eq!(response.status(),200);
+        let mut stream = response.bytes_stream();
+        let chunk = tokio::time::timeout(std::time::Duration::from_secs(2),stream.next())
+            .await.unwrap().unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&chunk).contains("partial"));
+        drop(stream);
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(5),async {
+            loop {
+                if ledger.dashboard_stats().await.unwrap().total_requests == 1 { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }).await.expect("disconnect must settle independently");
+        let stats = ledger.dashboard_stats().await.unwrap();
+        assert_eq!(stats.total_requests,1);
+        assert_eq!(stats.total_credits_charged,1);
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,99);
+    }
+
+    #[tokio::test]
+    async fn native_responses_repairs_late_tool_arguments_and_identity() {
+        let (addr, ledger, api_key) = spawn_test_relay().await;
+        let response = reqwest::Client::new().post(format!("http://{addr}/v1/responses"))
+            .bearer_auth(&api_key)
+            .json(&serde_json::json!({"model":"gemini-2.5-flash","input":"late-tools","stream":true}))
+            .send().await.unwrap();
+        assert_eq!(response.status(),200);
+        let body = response.text().await.unwrap();
+        let frames = body.lines().filter_map(|s|s.strip_prefix("data: "))
+            .map(|s|serde_json::from_str::<serde_json::Value>(s).unwrap()).collect::<Vec<_>>();
+        assert_eq!(frames.len(),6);
+        assert_eq!(frames[2]["type"],"response.function_call_arguments.delta");
+        assert_eq!(frames[3]["arguments"],r#"{"path":"fixture.txt"}"#);
+        assert_eq!(frames[3]["name"],"read_file");
+        assert_eq!(frames[4]["item"]["name"],"read_file");
+        assert_eq!(frames[4]["item"]["call_id"],"call_1");
+        assert_eq!(frames[4]["item"]["arguments"],r#"{"path":"fixture.txt"}"#);
+        assert_eq!(frames[5]["response"]["output"][0]["call_id"],"call_1");
+        assert!(frames[5]["response"]["usage"].get("cost").is_none());
+        for (i,frame) in frames.iter().enumerate() {
+            assert_eq!(frame["sequence_number"],i);
+        }
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,99);
+        let stats=ledger.dashboard_stats().await.unwrap();
+        assert_eq!(stats.total_requests,1);
+        assert_eq!(stats.total_prompt_tokens,12);
+        assert_eq!(stats.total_completion_tokens,8);
+    }
+
+    // Optional real CLI smoke test. Isolated fake upstream and ephemeral test account.
+    // Never reads the user's Codex or CC Switch login/configuration.
+    #[tokio::test]
+    #[ignore = "requires a locally installed Codex CLI"]
+    async fn codex_cli_real_client_local_smoke() {
+        let (addr,ledger,key)=spawn_test_relay_with_provider("gemini_openai","gemini-2.5-flash").await;
+        let root=std::env::temp_dir().join(format!("relay-codex-smoke-{}",std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let home=root.join("codex");
+        std::fs::create_dir(&home).unwrap();
+        let config=format!(r#"
+model = "gemini-2.5-flash"
+model_provider = "relay_fixture"
+web_search = "disabled"
+model_supports_reasoning_summaries = false
+model_reasoning_summary = "none"
+[model_providers.relay_fixture]
+name = "Local Relay test fixture"
+base_url = "http://{addr}/v1"
+wire_api = "responses"
+env_key = "RELAY_FIXTURE_KEY"
+request_max_retries = 0
+stream_max_retries = 0
+"#);
+        std::fs::write(home.join("config.toml"),config).unwrap();
+        let mut cmd=tokio::process::Command::new("codex");
+        cmd.current_dir(&root).env_clear()
+            .env("PATH",std::env::var_os("PATH").unwrap())
+            .env("HOME",&root).env("CODEX_HOME",&home)
+            .env("RELAY_FIXTURE_KEY",key).env("LANG","C.UTF-8")
+            .env("NO_PROXY","127.0.0.1,localhost")
+            .kill_on_drop(true)
+            .args(["exec","--skip-git-repo-check","--ephemeral","--sandbox","read-only","--color","never","codex-cli-local-smoke: reply with LOCAL_RELAY_OK"]);
+        let result=tokio::time::timeout(std::time::Duration::from_secs(40),cmd.output()).await;
+        std::fs::remove_dir_all(&root).unwrap();
+        let output=result.expect("CLI timeout").expect("CLI execution");
+        assert!(output.status.success(),"CLI failed: {}",String::from_utf8_lossy(&output.stderr));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("LOCAL_RELAY_OK"));
+        assert_eq!(ledger.dashboard_stats().await.unwrap().total_requests,1);
+    }
+
+    #[tokio::test]
+    async fn gemini_openai_responses_uses_chat_converter() {
+        let (addr,ledger,key)=spawn_test_relay_with_provider("gemini_openai","gemini-2.5-flash").await;
+        let res=reqwest::Client::new().post(format!("http://{addr}/v1/responses")).bearer_auth(&key)
+            .json(&serde_json::json!({"model":"gemini-2.5-flash","input":"codex-gemini-fixture","stream":true,
+                "store":false,"reasoning":{},"include":["reasoning.encrypted_content"],"prompt_cache_key":"fixture",
+                "client_metadata":{"session_id":"fixture"},"tools":[{"type":"namespace","name":"fixture",
+                "tools":[{"type":"function","name":"read","parameters":{"type":"object"},"strict":false}]}]}))
+            .send().await.unwrap();
+        let status=res.status();
+        let text=res.text().await.unwrap();
+        assert_eq!(status,200,"{text}");
+        assert!(text.contains("event: response.completed"),"{text}");
+        assert_eq!(ledger.dashboard_stats().await.unwrap().total_requests,1);
+    }
+
+    #[tokio::test]
+    async fn chat_only_responses_tools_and_billing() {
+        let (addr,ledger,api_key)=spawn_test_relay_with_provider("openai_chat","gpt-5").await;
+        let client=reqwest::Client::new();
+        let url=format!("http://{addr}/v1/responses");
+        let mut body=serde_json::json!({
+            "model":"gemini-2.5-flash","input":"read src/lib.rs","store":false,
+            "reasoning":{"effort":"high"},
+            "tools":[{"type":"function","name":"read_file","parameters":{"type":"object"}}]
+        });
+        let res=client.post(&url).bearer_auth(&api_key).json(&body).send().await.unwrap();
+        let status=res.status();
+        let reply:serde_json::Value=res.json().await.unwrap();
+        assert_eq!(status,200,"{reply}");
+        let call=&reply["output"][0];
+        assert_eq!(call["type"],"function_call");
+        assert_eq!(call["call_id"],"call_mock_1");
+        assert_eq!(call["name"],"read_file");
+        assert_eq!(reply["usage"]["input_tokens"],12);
+        body["input"]=serde_json::json!([
+            {"type":"message","role":"user","content":"read src/lib.rs"},
+            call,
+            {"type":"function_call_output","call_id":"call_mock_1","output":"fixture contents"}
+        ]);
+        let res=client.post(&url).bearer_auth(&api_key).json(&body).send().await.unwrap();
+        let status=res.status();
+        let reply:serde_json::Value=res.json().await.unwrap();
+        assert_eq!(status,200,"{reply}");
+        assert_eq!(reply["output"][0]["content"][0]["text"],"Read complete");
+        body["input"]="read".into();
+        body["stream"]=true.into();
+        let res=client.post(&url).bearer_auth(&api_key).json(&body).send().await.unwrap();
+        assert_eq!(res.status(),200);
+        let text=res.text().await.unwrap();
+        let frames=text.lines().filter_map(|s|s.strip_prefix("data: ")).map(|s|serde_json::from_str::<serde_json::Value>(s).unwrap()).collect::<Vec<_>>();
+        assert!(frames.iter().any(|v|v["type"]=="response.function_call_arguments.delta"));
+        let last=frames.last().unwrap();
+        assert_eq!(last["type"],"response.completed");
+        assert_eq!(last["response"]["output"][0]["call_id"],"call_stream");
+        assert_eq!(last["response"]["output"][0]["arguments"],r#"{"path":"src/lib.rs"}"#);
+        assert_eq!(last["response"]["usage"]["input_tokens"],12);
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,97);
+        let stats=ledger.dashboard_stats().await.unwrap();
+        assert_eq!(stats.total_requests,3);
+        assert_eq!(stats.total_prompt_tokens,36);
+        assert_eq!(stats.total_completion_tokens,24);
+        body["input"]="truncate".into();
+        let res=client.post(&url).bearer_auth(&api_key).json(&body).send().await.unwrap();
+        let text=res.text().await.unwrap();
+        assert!(text.contains("event: error"));
+        assert!(!text.contains("event: response.completed"));
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,96);
+    }
+
+    #[tokio::test]
+    async fn native_responses_stream_terminal_and_truncation() {
+        let (addr, ledger, api_key) = spawn_test_relay().await;
+        let client = reqwest::Client::new();
+        let endpoint = format!("http://{addr}/v1/responses");
+        let mut req = serde_json::json!({"model":"gemini-2.5-flash","input":"hello","stream":true});
+        let response = client.post(&endpoint).bearer_auth(&api_key).json(&req).send().await.unwrap();
+        assert_eq!(response.status(),200);
+        assert!(response.headers()["content-type"].to_str().unwrap().starts_with("text/event-stream"));
+        let body = response.text().await.unwrap();
+        assert!(body.contains("event: response.created"));
+        assert!(body.contains("event: response.output_text.delta"));
+        assert!(body.contains("event: response.completed"));
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,99);
+        let stats = ledger.dashboard_stats().await.unwrap();
+        assert_eq!(stats.total_prompt_tokens,12);
+        assert_eq!(stats.total_completion_tokens,8);
+        req["input"] = serde_json::json!("truncate");
+        let response = client.post(&endpoint).bearer_auth(&api_key).json(&req).send().await.unwrap();
+        let body = response.text().await.unwrap();
+        assert!(body.contains("event: error"));
+        assert!(!body.contains("event: response.completed"));
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,98);
+        assert_eq!(ledger.dashboard_stats().await.unwrap().total_requests,2);
+    }
+
+    #[tokio::test]
+    async fn native_responses_disconnect_settles_once() {
+        use futures_util::StreamExt;
+        let (addr, ledger, api_key) = spawn_test_relay().await;
+        let client = reqwest::Client::new();
+        let response = client.post(format!("http://{addr}/v1/responses")).bearer_auth(&api_key)
+            .json(&serde_json::json!({"model":"gemini-2.5-flash","input":"disconnect","stream":true}))
+            .send().await.unwrap();
+        assert_eq!(response.status(),200);
+        let mut stream = response.bytes_stream();
+        tokio::time::timeout(std::time::Duration::from_secs(2),async {
+            let mut output = String::new();
+            while let Some(chunk) = stream.next().await {
+                output.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+                if output.contains("response.output_text.delta") { return; }
+            }
+            panic!("missing Responses delta");
+        }).await.unwrap();
+        drop(stream);
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(5),async {
+            loop {
+                if ledger.dashboard_stats().await.unwrap().total_requests == 1 { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,99);
+        assert_eq!(ledger.dashboard_stats().await.unwrap().total_requests,1);
+    }
+
+    #[tokio::test]
+    async fn full_e2e_openai_anthropic_risk_and_zero_trust() {
+        let (addr, ledger, api_key) = spawn_test_relay().await;
         let client = reqwest::Client::new();
         // 1. OpenAI chat completion succeeds & charges exactly 1 credit
         let r1 = client
@@ -199,9 +716,11 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(generated.status(), 200);
-        assert_eq!(generated.headers()["content-type"], "application/zip");
+        let generated_status = generated.status();
+        let generated_headers = generated.headers().clone();
         let bytes = generated.bytes().await.unwrap();
+        assert_eq!(generated_status, 200, "YSM response body: {}", String::from_utf8_lossy(&bytes));
+        assert_eq!(generated_headers["content-type"], "application/zip");
         assert!(bytes.starts_with(b"PK\x03\x04"));
         assert!(bytes.windows(b"textures/default.png".len()).any(|w| w == b"textures/default.png"));
         assert!(bytes.windows(b"renders/turnaround.png".len()).any(|w| w == b"renders/turnaround.png"));

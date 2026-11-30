@@ -1,13 +1,12 @@
-import { useEffect, useState } from "react";
-import { Coins, ExternalLink, Gift, History, RefreshCw, Sparkles, Users } from "lucide-react";
+import { UsageAnalyticsPanel } from "./UsageAnalyticsPanel";
+import { useState } from "react";
+import { Coins, ExternalLink, Gift, Sparkles, Users } from "lucide-react";
 import {
   activateTrialCard,
   bindAffiliate,
-  fetchUsageLogs,
   redeemCode,
   transferAffiliate,
   type MeResp,
-  type UsageLogItem,
 } from "../api";
 
 interface Props {
@@ -24,24 +23,6 @@ export function WalletLogsPanel({ mode, jwt, adminKey, me, onRefresh, onOpenAuth
   const [code, setCode] = useState("");
   const [referrer, setReferrer] = useState("");
   const [busy, setBusy] = useState(false);
-  const [logs, setLogs] = useState<UsageLogItem[]>([]);
-  const [scope, setScope] = useState("own");
-
-  const loadLogs = async () => {
-    if (!jwt && !adminKey) return;
-    try {
-      const res = await fetchUsageLogs(jwt, adminKey);
-      setLogs(res.logs || []);
-      setScope(res.scope || "own");
-    } catch {
-      setLogs([]);
-    }
-  };
-
-  useEffect(() => {
-    if (mode === "logs") loadLogs();
-  }, [mode, jwt, adminKey]);
-
   const handleRedeem = async () => {
     if (!jwt) return onOpenAuth();
     if (!code.trim()) return;
@@ -88,51 +69,7 @@ export function WalletLogsPanel({ mode, jwt, adminKey, me, onRefresh, onOpenAuth
     }
   };
 
-  if (mode === "logs") {
-    return (
-      <div className="card">
-        <div className="card-header">
-          <h3 className="card-title">
-            <History size={17} color="var(--primary)" /> 调用与计费日志（{scope === "all" ? "全站视图" : "个人视图"}）
-          </h3>
-          <button className="btn btn-sm" onClick={loadLogs}>
-            <RefreshCw size={13} /> 刷新
-          </button>
-        </div>
-        <div className="table-wrap">
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>时间</th>
-                <th>模型</th>
-                <th>总 Tokens</th>
-                <th>实扣积分</th>
-              </tr>
-            </thead>
-            <tbody>
-              {logs.map((l, i) => (
-                <tr key={i}>
-                  <td className="mono">{new Date(l.created_at * 1000).toLocaleString()}</td>
-                  <td className="mono" style={{ fontWeight: 600 }}>{l.model}</td>
-                  <td>{l.tokens.toLocaleString()}</td>
-                  <td>
-                    <span className="pill pill-user">-{l.credits} 积分</span>
-                  </td>
-                </tr>
-              ))}
-              {logs.length === 0 && (
-                <tr>
-                  <td colSpan={4} style={{ textAlign: "center", color: "var(--text-muted)", padding: 28 }}>
-                    {jwt || adminKey ? "暂无调用日志" : "请先登录查看您的调用日志"}
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
-    );
-  }
+  if (mode === "logs") return <UsageAnalyticsPanel jwt={jwt} adminKey={adminKey}/>;
 
   const wallet = me?.wallet;
   const trialCards = me?.trial_cards || [];
