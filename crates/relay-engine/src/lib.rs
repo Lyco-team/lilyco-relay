@@ -1,3 +1,4 @@
+mod reasoning;
 pub mod gemini_adapter;
 pub mod ledger;
 pub mod query;

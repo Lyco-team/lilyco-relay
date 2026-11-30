@@ -192,6 +192,36 @@ impl UpstreamRouter {
         m.to_string()
     }
 
+    fn chat_payload(
+        ch: &ChannelConfig,
+        model: &ModelConfig,
+        req: &ChatReq,
+        stream: bool,
+    ) -> Result<serde_json::Value, RelayError> {
+        let mut body = serde_json::to_value(req)
+            .map_err(|_| RelayError::InvalidInput("chat request serialization failed".into()))?;
+        let Some(object) = body.as_object_mut() else {
+            return Err(RelayError::InvalidInput(
+                "chat request must serialize as an object".into(),
+            ));
+        };
+        object.insert(
+            "model".into(),
+            serde_json::json!(Self::resolve_upstream_model(ch, model)),
+        );
+        object.insert("stream".into(), serde_json::json!(stream));
+        if stream {
+            object.insert(
+                "stream_options".into(),
+                serde_json::json!({ "include_usage": true }),
+            );
+        } else {
+            object.remove("stream_options");
+        }
+        crate::reasoning::apply(&mut body, ch, model, req.reasoning_effort.as_ref());
+        Ok(body)
+    }
+
     pub fn catalog(&self) -> &ModelsCatalog {
         &self.catalog
     }
@@ -503,15 +533,7 @@ impl UpstreamRouter {
         api_key: &str,
     ) -> Result<reqwest::Response, RelayError> {
         let url = format!("{}/chat/completions", ch.base_url.trim_end_matches('/'));
-        let upstream_model = Self::resolve_upstream_model(ch, model);
-        let mut body = serde_json::to_value(req)
-            .map_err(|_| RelayError::InvalidInput("chat request serialization failed".into()))?;
-        let Some(object) = body.as_object_mut() else {
-            return Err(RelayError::InvalidInput("chat request must serialize as an object".into()));
-        };
-        object.insert("model".into(), serde_json::json!(upstream_model));
-        object.insert("stream".into(), serde_json::json!(true));
-        object.insert("stream_options".into(), serde_json::json!({ "include_usage": true }));
+        let body = Self::chat_payload(ch, model, req, true)?;
         let mut builder = self.client.post(&url).bearer_auth(api_key).json(&body);
         if ch.provider == "openrouter" {
             builder = builder
@@ -564,12 +586,7 @@ impl UpstreamRouter {
     ) -> Result<UpstreamReply, RelayError> {
         let started = std::time::Instant::now();
         let url = format!("{}/chat/completions", ch.base_url.trim_end_matches('/'));
-        let payload = ChatReq {
-            model: Self::resolve_upstream_model(ch, model),
-            stream: false,
-            stream_options: None,
-            ..req.clone()
-        };
+        let payload = Self::chat_payload(ch, model, req, false)?;
         let mut builder = self
             .client
             .post(&url)

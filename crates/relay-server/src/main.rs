@@ -58,7 +58,11 @@ mod tests {
                     return ([("content-type","text/event-stream")],body).into_response();
                 }
                 if request["stream"] == true {
-                    assert_eq!(request["reasoning_effort"], "high");
+                    if request["model"].as_str().is_some_and(|model| model.starts_with("gpt-")) {
+                        assert_eq!(request["reasoning_effort"], "high");
+                    } else {
+                        assert!(request.get("reasoning_effort").is_none());
+                    }
                     assert_eq!(request["stream_options"]["include_usage"], true);
                     assert_eq!(request["tools"][0]["function"]["name"], "read_file");
                     if request["messages"].as_array().unwrap().iter().any(|m| m["content"] == "disconnect") {
@@ -79,7 +83,11 @@ mod tests {
                     return ([("content-type", "text/event-stream")], frames.concat()).into_response();
                 }
                 if request["tools"][0]["function"]["name"] == "read_file" {
-                    assert_eq!(request["reasoning_effort"], "high");
+                    if request["model"].as_str().is_some_and(|model| model.starts_with("gpt-")) {
+                        assert_eq!(request["reasoning_effort"], "high");
+                    } else {
+                        assert!(request.get("reasoning_effort").is_none());
+                    }
                     let is_result = request["messages"].as_array().unwrap().iter().any(|m| m["role"] == "tool");
                     let message = if is_result {
                         let result = request["messages"].as_array().unwrap().iter().find(|m| m["role"] == "tool").unwrap();
@@ -660,9 +668,11 @@ stream_max_retries = 0
             .send()
             .await
             .unwrap();
-        assert_eq!(generated.status(), 200);
-        assert_eq!(generated.headers()["content-type"], "application/zip");
+        let generated_status = generated.status();
+        let generated_headers = generated.headers().clone();
         let bytes = generated.bytes().await.unwrap();
+        assert_eq!(generated_status, 200, "YSM response body: {}", String::from_utf8_lossy(&bytes));
+        assert_eq!(generated_headers["content-type"], "application/zip");
         assert!(bytes.starts_with(b"PK\x03\x04"));
         assert!(bytes.windows(b"textures/default.png".len()).any(|w| w == b"textures/default.png"));
         assert!(bytes.windows(b"renders/turnaround.png".len()).any(|w| w == b"renders/turnaround.png"));

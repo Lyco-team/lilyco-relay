@@ -15,15 +15,15 @@
 - 已通过：OpenAI 工具历史 null content、参数估算、stream_options 白名单。
 - 已通过：HTTP 两轮 Anthropic 工具调用 ID/参数/工具结果/钱包变更；拒绝注入字段。
 - 已通过：OpenAI SSE 工具分片、usage 显示/隐藏、正常结束与异常截断、连续请求流水计数。
-- 待完成：独立 Anthropic SSE 事件状态机（当前 Messages 仍非流式）；并行工具调用与签名 thinking 的完整转换；context_management 等尚未支持字段；cache_control、metadata 等仅接受或降级，不保证上游语义等价；严格工具 schema 的保证仍待补齐。
-- 待完成：客户端主动断连的异步结算 guard、原子幂等账本与断电恢复；真实上游模型能力识别、Codex Responses、Claude Code 真机及 dev 部署验证。没有部署生产。
+- 已通过：Anthropic Messages SSE 事件状态机、并行工具索引归并、工具参数增量与 usage 结算；签名 thinking 输出仍不做伪造转换。待完成：context_management 等尚未支持字段；cache_control、metadata 仅接受或降级，不保证上游语义等价；严格工具 schema 的完整保证。
+- 待完成：进程崩溃后的持久化 hold 恢复、全局并发额度预留、真实上游模型能力识别、Responses ↔ Anthropic 无状态历史桥接、Codex/Claude Code 真机验收及 dev 部署验证。没有部署生产。
 
 ## 构建验证与已知障碍
 
 - cargo check --workspace --locked 通过。
 - cargo clippy --workspace --all-targets --locked 通过（存在既有警告）。
 - cargo fmt --all -- --check 未通过：仓库存在既有格式差异；仅格式化新 crate，不混入全仓格式化变更。
-- 全 workspace 测试：YSM 集成测试仍失败（HTTP 502）。本机独立运行 ysm-web/engine/generate.py 已复现 ModuleNotFoundError: ysm_engine；需要单独恢复其已固定版本的 Python 环境和 YSM_ENGINE_DIR。未删除/跳过旧测试，也未擅自安装其他项目依赖。
+- 历史障碍（2026-11-29）：全 workspace 测试曾因未设置 YSM_ENGINE_DIR 返回 HTTP 502；2026-11-30 已通过设置到已安装的 ysm-web/engine 并加入 scripts/test-workspace.sh 解决，当前完整测试通过。
 - 测试仅用本地 mock 和内存数据库，没有使用真实额度、真实凭据或线上账本。
 
 ## 回滚与分支
@@ -39,9 +39,28 @@
 - 原生 Responses SSE 转发支持 response.created、delta、completed / incomplete，保留上游事件名；异常截断不伪造成功终止，复用断连结算与 CC Switch 用量解析。适用于真正支持 Responses 的渠道。DB 渠道与静态配置均可选择；暂不对可能已受理的请求自动重试。Chat-only 渠道的 Responses 双向转换、工具/Thinking 历史与真实 Codex 验收仍待完成。
 - Web 按最近个人调用记录聚合模型用量，切换 tokens、请求数、积分，图表最多展示十个模型，明确不是全量历史；保留 CC Switch 数值格式化和许可证。缓存命中率、供应商维度、首字延迟和速度需要后端真实数据，不以缺失字段虚构。
 - YSM: 原 editable 安装指向已删除的 /tmp 目录；按 engine/requirements.txt 固定 commit 重新安装至原 .venv 后，generate.py 示例生成 ZIP 成功（8 个文件）。
-- 本机 cargo check --workspace --locked、设置 YSM_ENGINE_DIR 后的 cargo test --workspace --locked --no-fail-fast（36 项全通过）、pnpm build、git diff --check 均通过。Web 构建仍有既有大 chunk 警告；全仓 fmt 基线差异未整体格式化。
+- 历史第二、三阶段验收（2026-11-29）：cargo check、设置 YSM_ENGINE_DIR 的 workspace 测试（当时 36 项）、pnpm build、git diff --check 通过。2026-11-30 的当前完整测试结果见下方验证更新。Web 构建仍有既有大 chunk 警告；全仓 fmt 基线差异未整体格式化。
 - dev SSH 与只读健康检查通过，服务当前健康；未部署。旧部署脚本会覆盖远端 models.toml（dev 当前 469 个模型），后续仅在明确核对并保留线上配置、备份与回滚的前提下部署。未调用付费上游、未 push。
 
 ## Claude Code 2.1.332 tool description compatibility
 
 Actual CC Switch request log returned invalid_input: tool description exceeds 8000 chars. Raise the per-tool UTF-8 byte budget to 64 KiB and bound aggregate descriptions to 512 KiB. No tool description truncation, no relaxation of unknown-field rejection or authentication. Regression covers accepted long descriptions and both hard limits.
+
+
+## 2026-11-30 verification update
+
+- Re-ran cargo check --workspace --locked: passed.
+- Re-ran cargo test --workspace --locked: passed when YSM_ENGINE_DIR=/home/lilyco/code/ysm-web/engine points at the installed, pinned YSM worker. The earlier 502 was an environment-path failure (./ysm-engine was not present in the test working directory), not a Claude protocol regression.
+- Added scripts/test-workspace.sh to auto-discover the sibling ../ysm-web/engine, validate its .venv/bin/python and generate.py, and run the complete locked workspace suite. It fails early with setup guidance if the worker is missing rather than silently skipping YSM coverage.
+- cargo clippy --workspace --all-targets --locked passes with existing warnings in the vendored CC Switch protocol code; warnings are not promoted to errors.
+- pnpm --dir web build passes; existing large-chunk and upstream PURE-annotation warnings remain non-fatal.
+- cargo fmt --all -- --check still reports broad pre-existing formatting differences across the workspace. No repository-wide formatting sweep was applied, to avoid mixing unrelated changes into protocol work.
+- The untracked deploy/moss/ directory was left untouched. No production deployment, live provider call, credential change, or push was performed.
+
+
+## Claude Code reasoning effort routing (2026-11-30)
+
+- Anthropic request conversion now preserves explicit output_config.effort, accepts the observed top-level reasoning_effort alias, maps thinking.adaptive to xhigh, and buckets thinking.enabled budgets (<4k low, 4k–15,999 medium, >=16k high). Explicit thinking.disabled suppresses effort.
+- Upstream parameters are route-aware rather than blindly forwarded: OpenAI o-series/GPT-5+/Grok-4.5+ use allowlisted reasoning_effort; DeepSeek uses low/high/max tiers; OpenRouter uses reasoning.effort (max clamps to xhigh). Gemini, Kimi, Qwen, GLM, Llama, GPT-4 and unknown routes omit the field to avoid unsupported-parameter 400/422 responses.
+- No vendor signature is fabricated. Unsigned reasoning_content from Chat Completions remains rejected for Anthropic SSE; CC Switch's reasoning_bridge opaque carrier is deferred until a full Responses ↔ Anthropic history bridge exists.
+- Added route-level regression tests and preserved the existing Claude two-turn tool billing, Anthropic SSE tool blocks, and OpenAI SSE usage/truncation tests.
