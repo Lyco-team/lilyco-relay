@@ -28,6 +28,9 @@ pub(super) fn supports_request(req: &ChatReq) -> bool {
 
 /// Only known pre-response availability failures are eligible.
 pub(super) fn retryable(error: &RelayError) -> bool {
+    if matches!(error, RelayError::UpstreamBackoff { .. }) {
+        return true;
+    }
     let RelayError::UpstreamFailed(detail) = error else {
         return false;
     };

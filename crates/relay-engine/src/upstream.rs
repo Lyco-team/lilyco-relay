@@ -453,16 +453,42 @@ impl UpstreamRouter {
         "该上游未开放余额接口（已测通）".to_string()
     }
 
+    fn cooldown_remaining(&self, channel_id: &str) -> u64 {
+        self.state.cooldowns.get(channel_id)
+            .map_or(0, |until| until.saturating_sub(now_unix()))
+    }
+
     fn is_cooled(&self, channel_id: &str) -> bool {
-        let now = now_unix();
-        self.state
-            .cooldowns
-            .get(channel_id)
-            .is_some_and(|until| *until > now)
+        self.cooldown_remaining(channel_id) > 0
     }
 
     fn trip_cooldown(&self, channel_id: &str, secs: u64) {
-        self.state.cooldowns.insert(channel_id.to_string(), now_unix() + secs);
+        let until = now_unix().saturating_add(secs);
+        let mut entry = self.state.cooldowns.entry(channel_id.to_string()).or_insert(until);
+        *entry = (*entry).max(until);
+    }
+
+    fn cooling_error(&self, channel_id: &str) -> RelayError {
+        let remaining = self.cooldown_remaining(channel_id);
+        let detail = format!("channel {channel_id} cooling down");
+        if remaining == 0 {
+            return RelayError::UpstreamFailed(detail);
+        }
+        RelayError::UpstreamBackoff { detail, retry_after_secs: remaining }
+    }
+
+    fn rate_limit_error(&self, channel_id: &str, headers: &reqwest::header::HeaderMap, minimum: u64) -> RelayError {
+        // RFC Retry-After delay-seconds; invalid or date-form values retain
+        // the existing conservative minimum. Never shorten an active cooldown.
+        let delay = headers.get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(minimum).max(minimum);
+        self.trip_cooldown(channel_id, delay);
+        RelayError::UpstreamBackoff {
+            detail: format!("upstream {channel_id} returned HTTP 429"),
+            retry_after_secs: self.cooldown_remaining(channel_id).max(1),
+        }
     }
 
     /// Try all DB-backed pool channels first (automatic failover on 429/5xx), then fall back to TOML env channel.
@@ -496,7 +522,13 @@ impl UpstreamRouter {
             }
         }
         if pinned && owner_present {
-            return Err(last_err.unwrap_or_else(|| RelayError::UpstreamFailed("free model channel cooling down or quota unavailable".into())));
+            return Err(last_err.unwrap_or_else(|| {
+                if self.is_cooled(&model.channel_id) {
+                    self.cooling_error(&model.channel_id)
+                } else {
+                    RelayError::UpstreamFailed("free model channel cooling down or quota unavailable".into())
+                }
+            }));
         }
         match self.call_chat(model, req).await {
             Ok(r) => Ok(r),
@@ -546,7 +578,13 @@ impl UpstreamRouter {
             }
         }
         if pinned && owner_present {
-            return Err(last_err.unwrap_or_else(|| RelayError::UpstreamFailed("free model channel cooling down or quota unavailable".into())));
+            return Err(last_err.unwrap_or_else(|| {
+                if self.is_cooled(&model.channel_id) {
+                    self.cooling_error(&model.channel_id)
+                } else {
+                    RelayError::UpstreamFailed("free model channel cooling down or quota unavailable".into())
+                }
+            }));
         }
         if let Some(ch) = self.catalog.find_channel(&model.channel_id)
             && !self.is_cooled(&ch.id)
@@ -586,7 +624,10 @@ impl UpstreamRouter {
         })?;
         let status = resp.status();
         if !status.is_success() {
-            if matches!(status.as_u16(), 401 | 402 | 403 | 429) || status.is_server_error() {
+            if status.as_u16() == 429 {
+                return Err(self.rate_limit_error(&ch.id, resp.headers(), 30));
+            }
+            if matches!(status.as_u16(), 401 | 402 | 403) || status.is_server_error() {
                 self.trip_cooldown(&ch.id, 30);
             }
             return Err(RelayError::UpstreamFailed(format!("upstream {} stream HTTP {}", ch.id, status.as_u16())));
@@ -661,7 +702,10 @@ impl UpstreamRouter {
             RelayError::UpstreamFailed(format!("upstream {} network timeout", ch.id))
         })?;
         let status = resp.status();
-        if matches!(status.as_u16(), 401 | 402 | 403 | 429) || status.is_server_error() {
+        if status.as_u16() == 429 {
+            return Err(self.rate_limit_error(&ch.id, resp.headers(), 60));
+        }
+        if matches!(status.as_u16(), 401 | 402 | 403) || status.is_server_error() {
             self.trip_cooldown(&ch.id, 60);
             return Err(RelayError::UpstreamFailed(format!(
                 "upstream {} returned HTTP {}",
@@ -1200,5 +1244,22 @@ impl UpstreamRouter {
             .await
             .map_err(|e| RelayError::UpstreamFailed(format!("probe failed: {e}")))?;
         Ok(start.elapsed().as_millis() as u64)
+    }
+}
+
+#[cfg(test)]
+mod cooldown_tests {
+    use super::*;
+
+    #[test]
+    fn later_failures_cannot_shorten_provider_backoff() {
+        let router = UpstreamRouter::new(ModelsCatalog { channels: vec![], models: vec![] }).unwrap();
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, reqwest::header::HeaderValue::from_static("120"));
+        let error = router.rate_limit_error("fixture", &headers, 30);
+        assert!(matches!(error, RelayError::UpstreamBackoff { retry_after_secs: 119..=120, .. }));
+        router.trip_cooldown("fixture", 10);
+        assert!((119..=120).contains(&router.cooldown_remaining("fixture")));
+        assert!(router.is_cooled("fixture"));
     }
 }

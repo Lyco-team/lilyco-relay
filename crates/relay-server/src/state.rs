@@ -34,7 +34,13 @@ impl AppState {
             .unwrap_or(&self.runtime.cfg.storage.default_lang);
         let msg = self.runtime.i18n.get(lang, err.code());
         let status = StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        (status, Json(err.to_body(&msg))).into_response()
+        let mut response = (status, Json(err.to_body(&msg))).into_response();
+        if let RelayError::UpstreamBackoff { retry_after_secs, .. } = err
+            && let Ok(value) = axum::http::HeaderValue::from_str(&retry_after_secs.to_string())
+        {
+            response.headers_mut().insert(axum::http::header::RETRY_AFTER, value);
+        }
+        response
     }
 
     pub fn extract_bearer(headers: &HeaderMap) -> Option<String> {
