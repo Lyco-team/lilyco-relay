@@ -57,6 +57,14 @@ mod tests {
                     let body=frames.iter().map(|v|format!("data: {v}\n\n")).collect::<String>()+"data: [DONE]\n\n";
                     return ([("content-type","text/event-stream")],body).into_response();
                 }
+                if request["stream"]==true && request["messages"][0]["content"]=="gemini-unindexed-fixture" {
+                    let frames=[
+                        serde_json::json!({"id":"fixture","model":"gemini-2.5-flash","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"id":"call_a","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"fixture.txt\"}"}}]},"finish_reason":"stop"}]}),
+                        serde_json::json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":8}}),
+                    ];
+                    let body=frames.iter().map(|v|format!("data: {v}\n\n")).collect::<String>()+"data: [DONE]\n\n";
+                    return ([("content-type","text/event-stream")],body).into_response();
+                }
                 if request["stream"]==true && request["messages"][0]["content"]=="gemini-empty-fixture" {
                     let frames=[
                         serde_json::json!({"id":"fixture","model":"gemini-2.5-flash","choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}),
@@ -454,6 +462,30 @@ mod tests {
         let stats = ledger.dashboard_stats().await.unwrap();
         assert_eq!(stats.total_requests,3);
         assert_eq!(stats.total_credits_charged,3);
+    }
+
+    #[tokio::test]
+    async fn gemini_unindexed_tool_stop_is_repaired_for_both_clients() {
+        let (addr,ledger,key)=spawn_test_relay_with_provider("gemini_openai","gemini-2.5-flash").await;
+        let client=reqwest::Client::new();
+        let chat=client.post(format!("http://{addr}/v1/chat/completions"))
+            .bearer_auth(&key).json(&serde_json::json!({"model":"gemini-2.5-flash","stream":true,
+            "messages":[{"role":"user","content":"gemini-unindexed-fixture"}]})).send().await.unwrap();
+        let body=chat.text().await.unwrap();
+        let first=body.lines().filter_map(|l|l.strip_prefix("data: ")).next().unwrap();
+        let v:serde_json::Value=serde_json::from_str(first).unwrap();
+        assert_eq!(v["choices"][0]["delta"]["tool_calls"][0]["index"],0);
+        assert_eq!(v["choices"][0]["finish_reason"],"tool_calls");
+        assert!(body.contains("[DONE]"));
+        let claude=client.post(format!("http://{addr}/v1/messages"))
+            .header("x-api-key",&key).json(&serde_json::json!({"model":"gemini-2.5-flash","max_tokens":512,"stream":true,
+            "messages":[{"role":"user","content":"gemini-unindexed-fixture"}]})).send().await.unwrap();
+        let body=claude.text().await.unwrap();
+        assert!(body.contains("event: content_block_start"),"{body}");
+        assert!(body.contains("call_a"),"{body}");
+        assert!(body.contains("\"stop_reason\":\"tool_use\""),"{body}");
+        assert!(body.contains("event: message_stop"),"{body}");
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,98);
     }
 
     #[tokio::test]

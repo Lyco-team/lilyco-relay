@@ -600,6 +600,7 @@ pub(super) fn stream_response(upstream: reqwest::Response, mut guard: BillingGua
     let mut shape = guard.observation.metrics.route.as_ref()
         .filter(|route| route.provider == "gemini_openai")
         .map(|_| relay_protocol::GeminiChatShape::default());
+    let mut repair = shape.as_ref().map(|_| relay_protocol::GeminiChatRepair::default());
     let stream = async_stream::stream! {
         let mut es = upstream.bytes_stream().eventsource();
         let mut translator = AnthropicStream::default();
@@ -618,7 +619,7 @@ pub(super) fn stream_response(upstream: reqwest::Response, mut guard: BillingGua
                 saw_done = true;
                 break;
             }
-            let Ok(value) = serde_json::from_str::<Value>(&ev.data) else { break; };
+            let Ok(mut value) = serde_json::from_str::<Value>(&ev.data) else { break; };
             if value.get("error").is_some() { break; }
             guard.observe(&value);
             if let Some(shape) = shape.as_mut() {
@@ -628,6 +629,12 @@ pub(super) fn stream_response(upstream: reqwest::Response, mut guard: BillingGua
                     // response. Still consume the trailing raw usage snapshot.
                     failure = "Gemini stream returned no text or tool calls";
                     continue;
+                }
+            }
+            if let Some(repair) = repair.as_mut() {
+                if repair.repair(&mut value).is_err() {
+                    failure = "invalid Gemini tool stream";
+                    break;
                 }
             }
             match &mode {

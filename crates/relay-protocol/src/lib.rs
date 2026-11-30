@@ -28,3 +28,5 @@ pub use cc_switch_vendor::{
 };
 
 pub use cc_switch_vendor::GeminiChatShape;
+
+pub use cc_switch_vendor::GeminiChatRepair;
