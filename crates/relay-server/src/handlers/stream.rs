@@ -21,6 +21,8 @@ struct StreamUsage {
     upstream: Option<TokenUsage>,
     chars: u64,
     observed: bool,
+    // Native Anthropic reports cumulative cache-excluded input and output in separate events.
+    native_usage: serde_json::Map<String,Value>,
 }
 
 impl StreamUsage {
@@ -48,7 +50,7 @@ pub(super) struct BillingGuard {
 impl BillingGuard {
     pub fn new(ledger: RelayLedger, billing: StreamBilling, prompt_est: u64) -> Self {
         Self { ledger, billing: Some(billing), usage: StreamUsage {
-            prompt_est, upstream: None, chars: 0, observed: false,
+            prompt_est, upstream: None, chars: 0, observed: false, native_usage: serde_json::Map::new(),
         }, observation: StreamObservation { started: std::time::Instant::now(), metrics: RequestMetrics {
             route: None, usage: UsageObservation::default(), timing: RequestTiming::default(), outcome: RequestOutcome::Cancelled,
         }}}
@@ -77,6 +79,35 @@ impl BillingGuard {
         stored.reported |= new.reported;
         if let Some(usage) = relay_protocol::cc_switch::parse_usage(value) {
             self.usage.upstream = Some(usage.billing_usage());
+        }
+    }
+
+    fn observe_native_anthropic(&mut self,value:&Value) {
+        if value["type"]=="ping" {return;}
+        self.observe(value);
+        let usage=match value["type"].as_str() {
+            Some("message_start")=>value.pointer("/message/usage"),
+            Some("message_delta")=>value.get("usage"),
+            _=>None,
+        };
+        if let Some(usage)=usage.and_then(Value::as_object) {
+            // Merge cumulative snapshots, not sums. Accept only actual numeric counts.
+            for key in ["input_tokens","output_tokens","cache_read_input_tokens","cache_creation_input_tokens"] {
+                if let Some(n)=usage.get(key).and_then(Value::as_u64) {self.usage.native_usage.insert(key.into(),n.into());}
+            }
+        }
+        let merged=json!({"type":"message","usage":self.usage.native_usage});
+        if let Some(counts)=relay_protocol::cc_switch::parse_usage(&merged) {
+            let observation=UsageObservation::from_response(&merged,Some("anthropic_native"));
+            self.observation.metrics.usage.cache_read=observation.cache_read;
+            self.observation.metrics.usage.cache_write=observation.cache_write;
+            let final_usage=value["type"]=="message_delta" && value.pointer("/usage/output_tokens").and_then(Value::as_u64).is_some();
+            if final_usage {self.observation.metrics.usage.reported=true;}
+            let mut tokens=counts.billing_usage();
+            if !self.observation.metrics.usage.reported {
+                tokens.completion_tokens=tokens.completion_tokens.max(self.usage.chars/3);
+            }
+            self.usage.upstream=Some(tokens);
         }
     }
 
@@ -120,6 +151,7 @@ impl Drop for BillingGuard {
 pub(super) async fn responses_json(upstream:reqwest::Response,mut guard:BillingGuard)->Result<Value,RelayError>{
     guard.set_route(&upstream);
     let bridge=upstream.extensions().get::<relay_protocol::CodexChatBridge>().cloned();
+    let anthropic=upstream.extensions().get::<relay_protocol::CodexAnthropicBridge>().cloned();
     let raw:Value=match upstream.json().await {
         Ok(value)=>value,
         Err(_)=>{
@@ -130,12 +162,12 @@ pub(super) async fn responses_json(upstream:reqwest::Response,mut guard:BillingG
     };
     guard.observe(&raw);
     if guard.usage.upstream.is_none() {
-        let content=raw.get("output").or_else(||raw.get("choices"));
+        let content=raw.get("output").or_else(||raw.get("choices")).or_else(||raw.get("content"));
         guard.usage.chars=content.map_or(0,|v|v.to_string().len() as u64);
     }
     let result=if raw.get("error").is_some() || raw["status"]=="failed" {
         Err(RelayError::UpstreamFailed("upstream response failed".into()))
-    } else if let Some(bridge)=bridge {bridge.finish_json(raw)} else {Ok(raw)};
+    } else if let Some(bridge)=bridge {bridge.finish_json(raw)} else if let Some(bridge)=anthropic {bridge.finish_json(raw)} else {Ok(raw)};
     match result {
         Ok(mut value)=>{
             guard.set_outcome(if value["status"]=="incomplete" {RequestOutcome::Incomplete} else {RequestOutcome::Success});
@@ -153,19 +185,31 @@ pub(super) async fn responses_json(upstream:reqwest::Response,mut guard:BillingG
 
 /// Convert the raw Chat SSE through CC Switch's state machine. Billing always
 /// observes the raw upstream frames, never converted or synthesized usage.
-fn responses_chat_stream(upstream:reqwest::Response,mut guard:BillingGuard,bridge:relay_protocol::CodexChatBridge)->Response{
+enum ResponsesConverter {
+    Chat(relay_protocol::CodexChatStream),
+    Anthropic(relay_protocol::CodexAnthropicStream),
+}
+fn responses_converted_stream(upstream:reqwest::Response,mut guard:BillingGuard,mut converter:ResponsesConverter)->Response{
     let stream=async_stream::stream!{
         let mut es=upstream.bytes_stream().eventsource();
-        let mut converter=bridge.stream();
         let mut terminal=false;
         while let Some(item)=es.next().await {
             let Ok(ev)=item else {break;};
             let done=ev.data.trim()=="[DONE]";
-            let events=if done {converter.finish()} else {
-                let Ok(value)=serde_json::from_str::<Value>(&ev.data) else {break;};
-                if value.get("error").is_some(){break;}
-                guard.observe(&value);
-                converter.push(&value)
+            let events=match &mut converter {
+                ResponsesConverter::Chat(c) if done => c.finish(),
+                ResponsesConverter::Anthropic(_) if done => break,
+                _=>{
+                    let Ok(value)=serde_json::from_str::<Value>(&ev.data) else {break;};
+                    if value.get("error").is_some(){break;}
+                    match &mut converter {
+                        ResponsesConverter::Chat(c)=>{guard.observe(&value);c.push(&value)}
+                        ResponsesConverter::Anthropic(c)=>{
+                            guard.observe_native_anthropic(&value);
+                            c.push(&value)
+                        }
+                    }
+                }
             };
             let Ok(events)=events else {break;};
             for mut value in events {
@@ -173,7 +217,7 @@ fn responses_chat_stream(upstream:reqwest::Response,mut guard:BillingGuard,bridg
                 strip_upstream_cost(&mut value);
                 if matches!(kind.as_str(),"response.completed"|"response.incomplete") {
                     terminal=true;
-                    if guard.usage.upstream.is_none(){value["response"]["usage"]=Value::Null;}
+                    if !guard.observation.metrics.usage.reported {value["response"]["usage"]=Value::Null;}
                     guard.set_outcome(if kind=="response.completed"{RequestOutcome::Success}else{RequestOutcome::Incomplete});
                     if guard.settle().await.is_ok(){
                         yield Ok::<Event,Infallible>(Event::default().event(kind).data(value.to_string()));
@@ -189,7 +233,7 @@ fn responses_chat_stream(upstream:reqwest::Response,mut guard:BillingGuard,bridg
         if !terminal {
             guard.set_outcome(RequestOutcome::Failed);
             let _=guard.settle().await;
-            yield Ok::<Event,Infallible>(Event::default().event("error").data(json!({"type":"error","code":"upstream_error","message":"Chat-to-Responses stream failed or truncated"}).to_string()));
+            yield Ok::<Event,Infallible>(Event::default().event("error").data(json!({"type":"error","code":"upstream_error","message":"converted Responses stream failed or truncated"}).to_string()));
         }
     };
     let mut resp=Sse::new(stream).keep_alive(KeepAlive::default()).into_response();
@@ -202,7 +246,10 @@ fn responses_chat_stream(upstream:reqwest::Response,mut guard:BillingGuard,bridg
 pub(super) fn responses_stream(upstream: reqwest::Response, mut guard: BillingGuard) -> Response {
     guard.set_route(&upstream);
     if let Some(bridge)=upstream.extensions().get::<relay_protocol::CodexChatBridge>().cloned() {
-        return responses_chat_stream(upstream,guard,bridge);
+        return responses_converted_stream(upstream,guard,ResponsesConverter::Chat(bridge.stream()));
+    }
+    if let Some(bridge)=upstream.extensions().get::<relay_protocol::CodexAnthropicBridge>().cloned() {
+        return responses_converted_stream(upstream,guard,ResponsesConverter::Anthropic(bridge.stream()));
     }
     let stream = async_stream::stream! {
         let mut es = upstream.bytes_stream().eventsource();
@@ -254,6 +301,13 @@ pub(super) enum StreamMode {
 }
 
 fn stream_output_chars(value: &Value) -> u64 {
+    if value["type"]=="content_block_delta" {
+        return ["text","thinking","partial_json"].iter()
+            .filter_map(|k|value["delta"][*k].as_str()).map(|s|s.len() as u64).sum();
+    }
+    if value["type"]=="content_block_start" {
+        return value.pointer("/content_block/text").and_then(Value::as_str).map_or(0,|s|s.len() as u64);
+    }
     if matches!(value["type"].as_str(), Some("response.output_text.delta" | "response.function_call_arguments.delta" | "response.reasoning_summary_text.delta" | "response.reasoning_text.delta")) {
         return value["delta"].as_str().map_or(0,str::len) as u64;
     }

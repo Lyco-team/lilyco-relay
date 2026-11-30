@@ -207,6 +207,58 @@ fn validate_tools(tools: &Value) -> Result<usize, RelayError> {
     Ok(identities.len())
 }
 
+pub(super) fn validate_stateless_request(
+    body: &Value,
+    upstream_model: &str,
+) -> Result<(Value, usize), RelayError> {
+    keys(
+        body,
+        &[
+            "model",
+            "input",
+            "instructions",
+            "tools",
+            "tool_choice",
+            "stream",
+            "max_output_tokens",
+            "parallel_tool_calls",
+            "temperature",
+            "top_p",
+            "reasoning",
+            "store",
+            "client_metadata",
+            "prompt_cache_key",
+            "include",
+        ],
+    )?;
+    if body.get("store").is_some_and(|v| v != &Value::Bool(false))
+        || body.get("instructions").is_some_and(|v| !v.is_string())
+    {
+        return Err(invalid());
+    }
+    validate_input(&body["input"])?;
+    validate_client_hints(body)?;
+    let tool_count = body
+        .get("tools")
+        .map(validate_tools)
+        .transpose()?
+        .unwrap_or(0);
+    if let Some(reasoning) = body.get("reasoning") {
+        keys(reasoning, &["effort"])?;
+        if reasoning.get("effort").is_some_and(|v| !v.is_string()) {
+            return Err(invalid());
+        }
+    }
+    let mut request = body.clone();
+    request["model"] = upstream_model.into();
+    if let Some(obj) = request.as_object_mut() {
+        for hint in ["client_metadata", "prompt_cache_key", "include"] {
+            obj.remove(hint);
+        }
+    }
+    Ok((request, tool_count))
+}
+
 #[derive(Clone)]
 pub struct CodexChatBridge {
     context: CodexToolContext,
@@ -214,51 +266,7 @@ pub struct CodexChatBridge {
 
 impl CodexChatBridge {
     pub fn prepare(body: &Value, upstream_model: &str) -> Result<(Value, Self), RelayError> {
-        keys(
-            body,
-            &[
-                "model",
-                "input",
-                "instructions",
-                "tools",
-                "tool_choice",
-                "stream",
-                "max_output_tokens",
-                "parallel_tool_calls",
-                "temperature",
-                "top_p",
-                "reasoning",
-                "store",
-                "client_metadata",
-                "prompt_cache_key",
-                "include",
-            ],
-        )?;
-        if body.get("store").is_some_and(|v| v != &Value::Bool(false))
-            || body.get("instructions").is_some_and(|v| !v.is_string())
-        {
-            return Err(invalid());
-        }
-        validate_input(&body["input"])?;
-        validate_client_hints(body)?;
-        let tool_count = body
-            .get("tools")
-            .map(validate_tools)
-            .transpose()?
-            .unwrap_or(0);
-        if let Some(reasoning) = body.get("reasoning") {
-            keys(reasoning, &["effort"])?;
-            if reasoning.get("effort").is_some_and(|v| !v.is_string()) {
-                return Err(invalid());
-            }
-        }
-        let mut request = body.clone();
-        request["model"] = upstream_model.into();
-        if let Some(obj) = request.as_object_mut() {
-            for hint in ["client_metadata", "prompt_cache_key", "include"] {
-                obj.remove(hint);
-            }
-        }
+        let (request, tool_count) = validate_stateless_request(body, upstream_model)?;
         let context = build_codex_tool_context_from_request(&request);
         let mut converted = responses_to_chat_completions_with_reasoning(request, None, false)
             .map_err(|_| invalid())?;
@@ -355,7 +363,7 @@ fn validate_item(item: &Value) -> Result<(), RelayError> {
     }
     Ok(())
 }
-fn validate_output(output: &Value) -> Result<(), RelayError> {
+pub(super) fn validate_output(output: &Value) -> Result<(), RelayError> {
     for item in output.as_array().ok_or_else(upstream)? {
         validate_item(item)?;
     }
@@ -389,32 +397,39 @@ impl CodexChatStream {
         self.decode(events)
     }
     fn decode(&mut self, events: Vec<bytes::Bytes>) -> Result<Vec<Value>, RelayError> {
-        let mut out = Vec::new();
-        for event in events {
-            let text = std::str::from_utf8(&event).map_err(|_| upstream())?;
-            let data = text
-                .lines()
-                .find_map(|s| s.strip_prefix("data: "))
-                .ok_or_else(upstream)?;
-            let mut value: Value = serde_json::from_str(data).map_err(|_| upstream())?;
-            if value["type"] == "response.failed" {
-                return Err(upstream());
-            }
-            if value["type"] == "response.output_item.done" {
-                validate_item(&value["item"])?;
-            }
-            if value["type"] == "response.completed" {
-                validate_output(&value["response"]["output"])?;
-                if value["response"]["status"] == "incomplete" {
-                    value["type"] = "response.incomplete".into();
-                }
-            }
-            value["sequence_number"] = self.sequence.into();
-            self.sequence = self.sequence.saturating_add(1);
-            out.push(value);
-        }
-        Ok(out)
+        decode_responses_frames(events, &mut self.sequence)
     }
+}
+
+pub(super) fn decode_responses_frames(
+    events: Vec<bytes::Bytes>,
+    sequence: &mut u64,
+) -> Result<Vec<Value>, RelayError> {
+    let mut out = Vec::new();
+    for event in events {
+        let text = std::str::from_utf8(&event).map_err(|_| upstream())?;
+        let data = text
+            .lines()
+            .find_map(|s| s.strip_prefix("data: "))
+            .ok_or_else(upstream)?;
+        let mut value: Value = serde_json::from_str(data).map_err(|_| upstream())?;
+        if value["type"] == "response.failed" {
+            return Err(upstream());
+        }
+        if value["type"] == "response.output_item.done" {
+            validate_item(&value["item"])?;
+        }
+        if value["type"] == "response.completed" {
+            validate_output(&value["response"]["output"])?;
+            if value["response"]["status"] == "incomplete" {
+                value["type"] = "response.incomplete".into();
+            }
+        }
+        value["sequence_number"] = (*sequence).into();
+        *sequence = sequence.saturating_add(1);
+        out.push(value);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

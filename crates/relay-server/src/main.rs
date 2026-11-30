@@ -160,6 +160,34 @@ mod tests {
             }
             ([("content-type","text/event-stream")],body).into_response()
         }));
+        let mock = mock.route("/messages",post(|headers:axum::http::HeaderMap,axum::Json(req):axum::Json<serde_json::Value>|async move{
+            use serde_json::json;
+            assert_eq!(headers["x-api-key"],"test-only-upstream");
+            assert_eq!(headers["anthropic-version"],"2023-06-01");
+            assert!(headers.get("authorization").is_none());
+            assert_eq!(req["model"],"claude-sonnet-4-6");
+            assert_eq!(req["max_tokens"],512);
+            assert!(req.get("client_metadata").is_none());
+            let usage=json!({"input_tokens":12,"output_tokens":8,"cache_read_input_tokens":5,"cache_creation_input_tokens":3});
+            if req["stream"]!=true {
+                return axum::Json(json!({"id":"msg_fixture","type":"message","role":"assistant",
+                    "model":"claude-sonnet-4-6","content":[{"type":"tool_use","id":"toolu_1","name":"read_file","input":{"path":"src/lib.rs"}}],
+                    "stop_reason":"tool_use","usage":usage})).into_response();
+            }
+            let mut frames=vec![
+                json!({"type":"message_start","message":{"id":"msg_fixture","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"usage":{"input_tokens":12,"output_tokens":0,"cache_read_input_tokens":5,"cache_creation_input_tokens":3}}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file","input":{}}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"src/lib.rs\"}"}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":8}})
+            ];
+            if !req["messages"].to_string().contains("native-truncate"){
+                frames.push(json!({"type":"message_stop"}));
+            }
+            let body=frames.iter().map(|v|format!("event: {}\ndata: {v}\n\n",v["type"].as_str().unwrap())).collect::<String>();
+            ([( "content-type","text/event-stream")],body).into_response()
+        }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -488,6 +516,48 @@ stream_max_retries = 0
         assert!(output.status.success(),"CLI failed: {}",String::from_utf8_lossy(&output.stderr));
         assert!(String::from_utf8_lossy(&output.stdout).contains("LOCAL_RELAY_OK"));
         assert_eq!(ledger.dashboard_stats().await.unwrap().total_requests,1);
+    }
+
+    #[tokio::test]
+    async fn native_anthropic_responses_tools_cache_and_truncation(){
+        let (addr,ledger,key)=spawn_test_relay_with_provider("anthropic_native","claude-sonnet-4-6").await;
+        let client=reqwest::Client::new();
+        let url=format!("http://{addr}/v1/responses");
+        let mut body=serde_json::json!({"model":"gemini-2.5-flash","input":"read",
+            "store":false,"tools":[{"type":"function","name":"read_file","parameters":{"type":"object"}}]});
+        let res=client.post(&url).bearer_auth(&key).json(&body).send().await.unwrap();
+        let status=res.status();
+        let data:serde_json::Value=res.json().await.unwrap();
+        assert_eq!(status,200,"{data}");
+        assert_eq!(data["output"][0]["call_id"],"toolu_1");
+        assert_eq!(data["usage"]["input_tokens"],20);
+        assert_eq!(data["usage"]["input_tokens_details"]["cached_tokens"],5);
+        body["stream"]=true.into();
+        let res=client.post(&url).bearer_auth(&key).json(&body).send().await.unwrap();
+        let status=res.status();
+        let text=res.text().await.unwrap();
+        assert_eq!(status,200,"{text}");
+        let frames=text.lines().filter_map(|s|s.strip_prefix("data: ")).map(|s|serde_json::from_str::<serde_json::Value>(s).unwrap()).collect::<Vec<_>>();
+        assert!(frames.iter().any(|v|v["type"]=="response.function_call_arguments.delta"));
+        let last=frames.last().unwrap();
+        assert_eq!(last["type"],"response.completed","{text}");
+        assert_eq!(last["response"]["output"][0]["arguments"],r#"{"path":"src/lib.rs"}"#);
+        assert_eq!(last["response"]["usage"]["input_tokens"],20);
+        assert_eq!(last["response"]["usage"]["output_tokens"],8);
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,98);
+        let stats=ledger.usage_analytics(Some("alice"),30).await.unwrap();
+        assert_eq!(stats["summary"]["input"],40);
+        assert_eq!(stats["summary"]["output"],16);
+        assert_eq!(stats["summary"]["cache_read"],10);
+        assert_eq!(stats["summary"]["cache_write"],6);
+        assert_eq!(stats["summary"]["successful"],2);
+        body["input"]="native-truncate".into();
+        let text=client.post(&url).bearer_auth(&key).json(&body).send().await.unwrap().text().await.unwrap();
+        assert!(text.contains("event: error"));
+        assert!(!text.contains("event: response.completed"));
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,97);
+        let stats=ledger.usage_analytics(Some("alice"),30).await.unwrap();
+        assert_eq!(stats["summary"]["failed"],1);
     }
 
     #[tokio::test]

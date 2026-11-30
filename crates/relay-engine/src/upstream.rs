@@ -809,15 +809,29 @@ impl UpstreamRouter {
         payload: &serde_json::Value,
     ) -> Result<reqwest::Response, RelayError> {
         let (base_url,key,provider)=route;
-        let (path,body,bridge)=if matches!(provider,"openai_chat" | "gemini_openai") {
-            let upstream_model=payload["model"].as_str()
-                .ok_or_else(||RelayError::InvalidInput("missing upstream model".into()))?;
-            let (body,bridge)=relay_protocol::CodexChatBridge::prepare(payload,upstream_model)?;
-            ("chat/completions",body,Some(bridge))
-        } else {("responses",payload.clone(),None)};
-        let url = format!("{}/{}", base_url.trim_end_matches('/'),path);
-        let mut response = self.client.post(url).bearer_auth(key)
-            .json(&body).send().await
+        let mut chat_bridge=None;
+        let mut anthropic_bridge=None;
+        let model=payload["model"].as_str()
+            .ok_or_else(||RelayError::InvalidInput("missing upstream model".into()))?;
+        let (path,body)=match provider {
+            "openai_chat" | "gemini_openai" => {
+                let (body,bridge)=relay_protocol::CodexChatBridge::prepare(payload,model)?;
+                chat_bridge=Some(bridge);
+                ("chat/completions",body)
+            }
+            "anthropic_native" => {
+                let (body,bridge)=relay_protocol::CodexAnthropicBridge::prepare(payload,model)?;
+                anthropic_bridge=Some(bridge);
+                ("messages",body)
+            }
+            _=>("responses",payload.clone()),
+        };
+        let url=format!("{}/{}",base_url.trim_end_matches('/'),path);
+        let request=self.client.post(url);
+        let request=if anthropic_bridge.is_some() {
+            request.header("x-api-key",key).header("anthropic-version","2023-06-01")
+        } else {request.bearer_auth(key)};
+        let mut response=request.json(&body).send().await
             .map_err(|_| RelayError::UpstreamFailed("responses upstream connection failed".into()))?;
         if !response.status().is_success() {
             return Err(RelayError::UpstreamFailed(format!("responses upstream HTTP {}",response.status().as_u16())));
@@ -826,7 +840,8 @@ impl UpstreamRouter {
             .is_some_and(|v| v.starts_with("text/event-stream")) {
             return Err(RelayError::UpstreamFailed("responses upstream did not return SSE".into()));
         }
-        if let Some(bridge)=bridge {response.extensions_mut().insert(bridge);}
+        if let Some(bridge)=chat_bridge {response.extensions_mut().insert(bridge);}
+        if let Some(bridge)=anthropic_bridge {response.extensions_mut().insert(bridge);}
         Ok(response)
     }
 

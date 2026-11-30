@@ -109,17 +109,23 @@ pub fn parse_usage(body: &Value) -> Option<UsageCounts> {
         body
     };
     if let Some(usage) = body.get("usage") {
+        let mut input = usage
+            .get("prompt_tokens")
+            .or_else(|| usage.get("input_tokens"))?
+            .as_u64()?;
+        let cache_read = openai_cache_read_tokens(usage);
+        let cache_write = openai_cache_write_tokens(usage);
+        if body["type"] == "message" {
+            input = input.checked_add(cache_read)?.checked_add(cache_write)?;
+        }
         return Some(UsageCounts {
-            input: usage
-                .get("prompt_tokens")
-                .or_else(|| usage.get("input_tokens"))?
-                .as_u64()?,
+            input,
             output: usage
                 .get("completion_tokens")
                 .or_else(|| usage.get("output_tokens"))?
                 .as_u64()?,
-            cache_read: openai_cache_read_tokens(usage),
-            cache_write: openai_cache_write_tokens(usage),
+            cache_read,
+            cache_write,
         });
     }
     let usage = body.get("usageMetadata")?;
@@ -140,6 +146,23 @@ pub fn parse_usage(body: &Value) -> Option<UsageCounts> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn native_anthropic_input_includes_read_and_write_cache_once() {
+        let usage = json!({"input_tokens":12,"output_tokens":8,"cache_read_input_tokens":5,"cache_creation_input_tokens":3});
+        let counts = parse_usage(&json!({"type":"message","usage":usage})).unwrap();
+        assert_eq!(
+            (
+                counts.input,
+                counts.output,
+                counts.cache_read,
+                counts.cache_write
+            ),
+            (20, 8, 5, 3)
+        );
+        let counts=parse_usage(&json!({"type":"response","usage":{"input_tokens":20,"output_tokens":8,"input_tokens_details":{"cached_tokens":5,"cache_write_tokens":3}}})).unwrap();
+        assert_eq!(counts.input, 20);
+    }
+
     #[test]
     fn extracts_wrapped_chat_and_deepseek_cache_without_double_counting() {
         let v = json!({"data":{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":12,

@@ -64,3 +64,6 @@ pub use relay_bridge::{CodexChatBridge, CodexChatStream};
 
 mod reasoning_bridge;
 mod streaming_responses;
+
+mod relay_anthropic_bridge;
+pub use relay_anthropic_bridge::{CodexAnthropicBridge, CodexAnthropicStream};

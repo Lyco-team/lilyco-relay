@@ -54,7 +54,7 @@ struct BlockState {
     done: bool,
 }
 
-struct AnthropicToResponsesState {
+pub(super) struct AnthropicToResponsesState {
     response_started: bool,
     completed: bool,
     response_id: String,
@@ -87,7 +87,7 @@ impl Default for AnthropicToResponsesState {
 }
 
 impl AnthropicToResponsesState {
-    fn with_tool_context(tool_context: CodexToolContext) -> Self {
+    pub(super) fn with_tool_context(tool_context: CodexToolContext) -> Self {
         Self {
             tool_context,
             ..Self::default()
@@ -147,7 +147,7 @@ impl AnthropicToResponsesState {
         ]
     }
 
-    fn handle_message_start(&mut self, data: &Value) -> Vec<Bytes> {
+    pub(super) fn handle_message_start(&mut self, data: &Value) -> Vec<Bytes> {
         if let Some(message) = data.get("message") {
             if let Some(id) = message.get("id").and_then(|v| v.as_str()) {
                 self.response_id = if id.starts_with("resp_") {
@@ -168,7 +168,7 @@ impl AnthropicToResponsesState {
         self.ensure_response_started()
     }
 
-    fn handle_content_block_start(&mut self, data: &Value) -> Vec<Bytes> {
+    pub(super) fn handle_content_block_start(&mut self, data: &Value) -> Vec<Bytes> {
         let mut events = self.ensure_response_started();
         let Some(index) = data.get("index").and_then(|v| v.as_u64()) else {
             return events;
@@ -275,7 +275,7 @@ impl AnthropicToResponsesState {
         events
     }
 
-    fn handle_content_block_delta(&mut self, data: &Value) -> Vec<Bytes> {
+    pub(super) fn handle_content_block_delta(&mut self, data: &Value) -> Vec<Bytes> {
         let Some(index) = data.get("index").and_then(|v| v.as_u64()) else {
             return Vec::new();
         };
@@ -330,7 +330,7 @@ impl AnthropicToResponsesState {
         }
     }
 
-    fn handle_content_block_stop(&mut self, data: &Value) -> Vec<Bytes> {
+    pub(super) fn handle_content_block_stop(&mut self, data: &Value) -> Vec<Bytes> {
         let Some(index) = data.get("index").and_then(|v| v.as_u64()) else {
             return Vec::new();
         };
@@ -434,7 +434,7 @@ impl AnthropicToResponsesState {
         }
     }
 
-    fn handle_message_delta(&mut self, data: &Value) -> Vec<Bytes> {
+    pub(super) fn handle_message_delta(&mut self, data: &Value) -> Vec<Bytes> {
         if let Some(reason) = data.pointer("/delta/stop_reason").and_then(|v| v.as_str()) {
             self.stop_reason = Some(reason.to_string());
         }
@@ -456,7 +456,7 @@ impl AnthropicToResponsesState {
             })
     }
 
-    fn finalize(&mut self) -> Vec<Bytes> {
+    pub(super) fn finalize(&mut self) -> Vec<Bytes> {
         if self.completed {
             return Vec::new();
         }
