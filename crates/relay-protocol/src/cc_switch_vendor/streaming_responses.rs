@@ -2454,7 +2454,7 @@ impl MessageEnd {
 /// Mutable state of one Responses → Anthropic SSE conversion. Each upstream
 /// event goes through [`Self::handle_event`], which appends the Anthropic SSE
 /// frames it produces to `out`; the stream loop yields them in order.
-struct ResponsesToAnthropicState {
+pub(super) struct ResponsesToAnthropicState {
     hosted_web_search_name: String,
     max_web_search_uses: Option<u64>,
     can_preserve_web_search_citations: bool,
@@ -2498,7 +2498,7 @@ struct ResponsesToAnthropicState {
 }
 
 impl ResponsesToAnthropicState {
-    fn new(
+    pub(super) fn new(
         hosted_web_search_name: String,
         max_web_search_uses: Option<u64>,
         can_preserve_web_search_citations: bool,
@@ -2569,7 +2569,15 @@ impl ResponsesToAnthropicState {
     }
 
     /// Converts one parsed upstream event. `Break` ends the stream loop.
-    fn handle_event(
+    // Relay frames SSE itself so it can settle billing before sending message_stop.
+    pub(super) fn take_terminal_frames(&mut self) -> Vec<Bytes> {
+        match self.message_end.take() {
+            Some(end) => vec![end.message_delta(), MessageEnd::message_stop()],
+            None => Vec::new(),
+        }
+    }
+
+    pub(super) fn handle_event(
         &mut self,
         event_name: &str,
         data: &Value,

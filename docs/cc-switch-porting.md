@@ -10,13 +10,13 @@ MIT 许可与版权：third_party/cc-switch/LICENSE。参考源码位于 ~/code/
 | providers/transform.rs、streaming.rs | 部分源码复用 | 已复用响应解包和结束原因映射；完整转换待移植 |
 | providers/responses_late_arguments.rs | 已移植核心及 17 项原测试，HTTP 已接入 | 适配 Relay 已有 SSE framing，保留上游修复；每请求状态隔离，4 MiB 累计工具帧上限，重排后序号连续 |
 | providers/transform_codex_chat.rs、streaming_codex_chat.rs | 已移植内核及原测试；HTTP 基础路径已接入 | 管理员显式选择 openai_chat；转换后执行严格 ChatReq 校验，受限 stateless 功能 |
-| providers/codex_chat_common.rs、inline_think.rs、claude_reasoning.rs、reasoning_bridge.rs | 前两项已移植；后两项待移植 | CC Switch Chat reasoning/inline thinking 输出转换已可用；不伪造厂商签名 |
-| providers/codex_chat_history.rs、codex_chat_tool_history.rs、codex_compaction.rs | 待移植 | 先解决租户、会话和历史存储隔离 |
-| providers/codex_responses_arguments.rs、codex_responses_sse.rs | 待移植 | 分别审核重复 JSON 键策略、流式状态机 |
-| providers/transform_codex_anthropic.rs、streaming_codex_anthropic.rs、transform_responses.rs、streaming_responses.rs | 待移植 | 建立完整协议矩阵，区分原生及转换模式 |
+| providers/codex_chat_common.rs、inline_think.rs、claude_reasoning.rs、reasoning_bridge.rs | common、inline_think、reasoning_bridge 已移植；claude_reasoning 待评估 | Thinking 内核已具备部分能力，公开边界仍拒绝未验证签名与历史重放 |
+| providers/codex_chat_history.rs、codex_chat_tool_history.rs、codex_compaction.rs | 后两项已移植内核，历史持久化待移植 | 先解决租户、会话和历史存储隔离 |
+| providers/codex_responses_arguments.rs、codex_responses_sse.rs | SSE 内核已移植；arguments 待评估 | 审核重复 JSON 键策略、流式状态机 |
+| providers/transform_codex_anthropic.rs、streaming_codex_anthropic.rs、transform_responses.rs、streaming_responses.rs | 四个内核及原版测试已移植；双向 stateless HTTP 已接入 | anthropic_native 与 openai_responses 显式渠道；签名 Thinking 和真实渠道验收待完成 |
 | providers/transform_gemini.rs、streaming_gemini.rs、gemini_schema.rs、gemini_shadow.rs | 待移植 | 校验媒体大小、工具 Schema、Thought Signature、上游真实能力 |
 | providers/transform_codex_chat_gemini_schema.rs、transform_codex_chat_moonshot_schema.rs、transform_codex_responses_* | 待移植 | 按厂商问题及原测试逐项评估 |
-| sse.rs、content_encoding.rs、json_canonical.rs、error_mapper.rs、media_sanitizer.rs、tool_media.rs | 待评估 | 优先独立纯模块；保留已有成熟依赖及严格校验 |
+| sse.rs、content_encoding.rs、json_canonical.rs、error_mapper.rs、media_sanitizer.rs、tool_media.rs | SSE、canonical、tool_media 已移植；其余待评估 | 优先独立纯模块；保留已有成熟依赖及严格校验 |
 | usage/calculator.rs、usage/logger.rs、handler_config.rs | 部分等价、待复用 | 保留独立多租户账本；上游真实成本与销售价格区分 |
 | circuit_breaker.rs、failover_switch.rs、provider_router.rs、upstream_pool.rs、model_mapper.rs | Relay 已有基础功能 | 对照上游改进容错、渠道映射、禁止不安全重试 |
 | body_filter.rs、upstream_guard.rs、browser_guard.rs、classifier_guard.rs、privacy_filter/ | 待评估 | 零信任审查；不记录敏感 prompt、凭据、工具参数 |
@@ -74,3 +74,12 @@ MIT 许可与版权：third_party/cc-switch/LICENSE。参考源码位于 ~/code/
 - Stateless input/namespace/tools validation remains strict. Unsupported reasoning effort, encrypted replay, hosted tools and unknown fields rejected; adaptive models requiring thinking cannot enter this limited mode. Output accepts text and function calls, validates tool arguments, rejects unknown block types, repeated indices and mismatched deltas. Requires message_delta with known stop reason and message_stop; truncated output does not emit a completed event. Conversion cap 16 MiB.
 - Native Anthropic input is fresh input plus cache read/write; raw cumulative usage snapshots are merged across message_start/message_delta before ledger settlement. Incomplete output without final usage is conservatively estimated; no fabricated provider cost. Cache counts stored separately, not double-counted in inclusive input. Existing pricing policy still charges inclusive input at the configured rate; separate cache rates remain pending.
 - Mock HTTP test covers native authentication header shape, model mapping, JSON/SSE tool calls, cache read/write, wallet debit and truncation. Reverse Anthropic client → Responses upstream route, full signed Thinking, real provider calls and dev rollout remain pending. No new dependencies.
+
+## Claude Messages → Responses-only HTTP path
+
+- Added an explicit openai_responses provider option in the admin channel selector. /v1/messages requests on a dedicated Responses-only pool use CC Switch transform_responses and streaming_responses; mixed protocol pools are rejected on this path instead of guessing. Existing Chat/Gemini routes are unchanged. Per-channel mapping, health/cooldown, quota, authorization, key scope/IP/risk checks, prehold and idempotent BillingGuard remain in force. No retry after possible acceptance.
+- Strict typed Anthropic request validation before conversion; the public stateless subset permits text, validated image input and ordinary function tools/text results. Reject unsupported strict:true, top_k, stop_sequences, active Thinking, signed/redacted history, output_config, reasoning_effort and max_tokens below the upstream minimum 16. Existing cache_control hints and metadata are not forwarded across provider boundaries. Explicit store:false, no shared cache identity; tool replay counts checked. No synthetic vendor signatures or hosted tools enabled.
+- Native Responses JSON and SSE conversion shares CC Switch state machine, late argument repair and raw usage accounting. Anthropic-facing fresh input excludes the reported cache read/write subsets; ledger bills inclusive source usage only once, with cache metrics separately stored. Require a terminal response and settle before message_delta/message_stop; errors/truncation use sanitized error frames. Missing final usage stays unreported and uses the established fallback, rather than a fabricated final count. Conversion budget 16 MiB.
+- Mock HTTP regression covers two-turn tool replay, upstream model and stateless settings, stream argument fragments, cache read/write, wallet settlement, truncation, unsupported field rejection/refund and missing credentials. Full signed Thinking, real upstream/client verification, separate cache price rates and deployment remain pending. No new dependencies.
+
+- 本轮验收：627 项协议测试、661 项默认 workspace 测试通过；1 项可选 Codex CLI 测试未重跑。cargo check 与 clippy 通过（存在警告）；Web TypeScript/Vite 构建通过，保留既有大 chunk 警告。回滚方式：独立分支 revert 本阶段提交即可，dev 未部署。

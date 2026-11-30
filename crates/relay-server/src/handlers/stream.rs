@@ -242,6 +242,82 @@ fn responses_converted_stream(upstream:reqwest::Response,mut guard:BillingGuard,
     resp
 }
 
+/// Explicit Responses-only upstream, translated into Anthropic Messages.
+pub(super) async fn claude_responses_json(upstream:reqwest::Response,mut guard:BillingGuard)->Result<Value,RelayError>{
+    guard.set_route(&upstream);
+    let result=match upstream.json::<Value>().await{
+        Ok(raw)=>{
+            guard.observe(&raw);
+            if guard.usage.upstream.is_none(){
+                guard.usage.chars=raw.get("output").map_or(0,|v|v.to_string().len() as u64);
+            }
+            let status=raw["status"].as_str().map(str::to_owned);
+            let converted=relay_protocol::ClaudeResponsesBridge::finish_json(raw);
+            guard.set_outcome(match (&converted,status.as_deref()){
+                (Ok(_),Some("completed"))=>RequestOutcome::Success,
+                (Ok(_),Some("incomplete"))=>RequestOutcome::Incomplete,
+                _=>RequestOutcome::Failed,
+            });
+            converted
+        }
+        Err(_)=>{
+            guard.set_outcome(RequestOutcome::Failed);
+            Err(RelayError::UpstreamFailed("invalid Responses upstream JSON".into()))
+        }
+    };
+    guard.settle().await?;
+    result
+}
+
+pub(super) fn claude_responses_stream(upstream:reqwest::Response,mut guard:BillingGuard)->Response{
+    guard.set_route(&upstream);
+    let stream=async_stream::stream!{
+        let mut es=upstream.bytes_stream().eventsource();
+        let mut converter=relay_protocol::ClaudeResponsesBridge::stream();
+        let mut repair=relay_protocol::ResponseToolRepair::default();
+        let mut terminal=false;
+        'upstream: while let Some(item)=es.next().await{
+            let Ok(ev)=item else{break;};
+            let Ok(value)=serde_json::from_str::<Value>(&ev.data) else{break;};
+            guard.observe(&value);
+            let Ok(events)=repair.push(value) else{break;};
+            for value in events{
+                let ending=matches!(value["type"].as_str(),Some("response.completed"|"response.incomplete"));
+                let outcome=if value["response"]["status"]=="incomplete"{RequestOutcome::Incomplete}else{RequestOutcome::Success};
+                let Ok(frames)=converter.push(&value) else{break 'upstream;};
+                if ending{
+                    if relay_protocol::cc_switch::parse_usage(&value).is_none(){
+                        // A provisional response.created usage snapshot is not final billing evidence.
+                        guard.observation.metrics.usage.reported=false;
+                        guard.usage.upstream=None;
+                    }
+                    // Commit before any final usage or message_stop is observable.
+                    guard.set_outcome(outcome);
+                    terminal=true;
+                    if guard.settle().await.is_err(){
+                        yield Ok::<Event,Infallible>(Event::default().event("error").data(json!({"type":"error","error":{"type":"api_error","message":"stream settlement failed"}}).to_string()));
+                        break 'upstream;
+                    }
+                }
+                for frame in frames{
+                    let Some(kind)=frame["type"].as_str() else{break 'upstream;};
+                    yield Ok::<Event,Infallible>(Event::default().event(kind).data(frame.to_string()));
+                }
+                if ending{break 'upstream;}
+            }
+        }
+        if !terminal{
+            guard.set_outcome(RequestOutcome::Failed);
+            let _=guard.settle().await;
+            yield Ok::<Event,Infallible>(Event::default().event("error").data(json!({"type":"error","error":{"type":"api_error","message":"Responses stream failed or truncated"}}).to_string()));
+        }
+    };
+    let mut resp=Sse::new(stream).keep_alive(KeepAlive::default()).into_response();
+    resp.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("no-cache"));
+    resp.headers_mut().insert("x-accel-buffering",HeaderValue::from_static("no"));
+    resp
+}
+
 /// Native Responses uses typed event names and terminal response objects, not [DONE].
 pub(super) fn responses_stream(upstream: reqwest::Response, mut guard: BillingGuard) -> Response {
     guard.set_route(&upstream);

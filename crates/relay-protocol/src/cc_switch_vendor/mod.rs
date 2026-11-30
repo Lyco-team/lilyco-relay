@@ -67,3 +67,6 @@ mod streaming_responses;
 
 mod relay_anthropic_bridge;
 pub use relay_anthropic_bridge::{CodexAnthropicBridge, CodexAnthropicStream};
+
+mod relay_claude_responses;
+pub use relay_claude_responses::{ClaudeResponsesBridge, ClaudeResponsesStream};

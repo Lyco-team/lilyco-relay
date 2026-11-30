@@ -120,6 +120,36 @@ mod tests {
         );
         let mock = mock.route("/responses", post(|axum::Json(request): axum::Json<serde_json::Value>| async move {
             assert_eq!(request["model"], "gemini-2.5-flash");
+            if request["input"].is_array() && request["input"].to_string().contains("claude-reverse-fixture") {
+                use serde_json::json;
+                assert_eq!(request["store"],false);
+                assert_eq!(request["max_output_tokens"],512);
+                assert_eq!(request["tools"][0]["name"],"read_file");
+                assert_eq!(request["parallel_tool_calls"],false);
+                assert!(request.get("metadata").is_none());
+                let args=r#"{"path":"fixture.txt"}"#;
+                let tool=json!({"type":"function_call","id":"fc_reverse","call_id":"call_reverse","name":"read_file","arguments":args,"status":"completed"});
+                let usage=json!({"input_tokens":20,"output_tokens":8,"input_tokens_details":{"cached_tokens":5,"cache_write_tokens":3}});
+                let followup=request["input"].as_array().unwrap().iter().any(|i|i["type"]=="function_call_output" && i["call_id"]=="call_reverse");
+                let response=json!({"id":"resp_reverse","object":"response","model":"gemini-2.5-flash","status":"completed","error":null,
+                    "output":if followup{json!([{"id":"msg_reverse","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Read complete","annotations":[]}]}])}else{json!([tool])},"usage":usage});
+                if request["stream"]!=true{
+                    return axum::Json(response).into_response();
+                }
+                let mut frames=vec![
+                    json!({"type":"response.created","sequence_number":0,"response":{"id":"resp_reverse","model":"gemini-2.5-flash","status":"in_progress","output":[]}}),
+                    json!({"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"type":"function_call","id":"fc_reverse","name":"read_file","call_id":"call_reverse","arguments":"","status":"in_progress"}}),
+                    json!({"type":"response.function_call_arguments.delta","sequence_number":2,"item_id":"fc_reverse","output_index":0,"delta":"{\"path\":"}),
+                    json!({"type":"response.function_call_arguments.delta","sequence_number":3,"item_id":"fc_reverse","output_index":0,"delta":"\"fixture.txt\"}"}),
+                    json!({"type":"response.function_call_arguments.done","sequence_number":4,"item_id":"fc_reverse","output_index":0,"arguments":args}),
+                    json!({"type":"response.output_item.done","sequence_number":5,"output_index":0,"item":tool}),
+                ];
+                if !request["input"].to_string().contains("truncate") {
+                    frames.push(json!({"type":"response.completed","sequence_number":6,"response":response}));
+                }
+                let body=frames.iter().map(|v|format!("event: {}\ndata: {v}\n\n",v["type"].as_str().unwrap())).collect::<String>();
+                return ([("content-type","text/event-stream")],body).into_response();
+            }
             if request["stream"] != true {
                 return axum::Json(serde_json::json!({
                     "id":"resp_mock","object":"response","status":"completed",
@@ -516,6 +546,66 @@ stream_max_retries = 0
         assert!(output.status.success(),"CLI failed: {}",String::from_utf8_lossy(&output.stderr));
         assert!(String::from_utf8_lossy(&output.stdout).contains("LOCAL_RELAY_OK"));
         assert_eq!(ledger.dashboard_stats().await.unwrap().total_requests,1);
+    }
+
+    #[tokio::test]
+    async fn claude_responses_only_tools_replay_cache_and_truncation(){
+        let (addr,ledger,key)=spawn_test_relay_with_provider("openai_responses","gemini-2.5-flash").await;
+        let client=reqwest::Client::new();
+        let url=format!("http://{addr}/v1/messages");
+        let mut body=serde_json::json!({"model":"gemini-2.5-flash","max_tokens":512,"messages":[{"role":"user","content":"claude-reverse-fixture"}],
+            "tools":[{"name":"read_file","input_schema":{"type":"object"}}],"tool_choice":{"type":"auto","disable_parallel_tool_use":true}});
+        let res=client.post(&url).header("x-api-key",&key).json(&body).send().await.unwrap();
+        let status=res.status();let reply:serde_json::Value=res.json().await.unwrap();
+        assert_eq!(status,200,"{reply}");
+        assert_eq!(reply["content"][0]["type"],"tool_use");
+        assert_eq!(reply["content"][0]["id"],"call_reverse");
+        assert_eq!(reply["content"][0]["input"]["path"],"fixture.txt");
+        assert_eq!(reply["usage"]["input_tokens"],12);
+        assert_eq!(reply["usage"]["cache_read_input_tokens"],5);
+        assert_eq!(reply["usage"]["cache_creation_input_tokens"],3);
+        assert_eq!(reply["stop_reason"],"tool_use");
+        body["messages"].as_array_mut().unwrap().extend([
+            serde_json::json!({"role":"assistant","content":reply["content"]}),
+            serde_json::json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"call_reverse","content":"fixture result"}]})
+        ]);
+        let res=client.post(&url).header("x-api-key",&key).json(&body).send().await.unwrap();
+        let status=res.status();let reply:serde_json::Value=res.json().await.unwrap();
+        assert_eq!(status,200,"{reply}");
+        assert_eq!(reply["content"][0]["text"],"Read complete");
+        body["messages"]=serde_json::json!([{"role":"user","content":"claude-reverse-fixture"}]);
+        body["stream"]=true.into();
+        let res=client.post(&url).header("x-api-key",&key).json(&body).send().await.unwrap();
+        let status=res.status();let text=res.text().await.unwrap();
+        assert_eq!(status,200,"{text}");
+        let frames=text.lines().filter_map(|s|s.strip_prefix("data: ")).map(|s|serde_json::from_str::<serde_json::Value>(s).unwrap()).collect::<Vec<_>>();
+        assert_eq!(frames.last().unwrap()["type"],"message_stop","{text}");
+        let args=frames.iter().filter_map(|v|v["delta"]["partial_json"].as_str()).collect::<String>();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&args).unwrap()["path"],"fixture.txt");
+        let end=frames.iter().find(|v|v["type"]=="message_delta").unwrap();
+        assert_eq!(end["usage"]["input_tokens"],12);
+        assert_eq!(end["usage"]["output_tokens"],8);
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,97);
+        let stats=ledger.usage_analytics(Some("alice"),30).await.unwrap();
+        assert_eq!(stats["summary"]["input"],60);
+        assert_eq!(stats["summary"]["output"],24);
+        assert_eq!(stats["summary"]["cache_read"],15);
+        assert_eq!(stats["summary"]["cache_write"],9);
+        body["messages"][0]["content"]="claude-reverse-fixture truncate".into();
+        let text=client.post(&url).header("x-api-key",&key).json(&body).send().await.unwrap().text().await.unwrap();
+        assert!(text.contains("event: error"),"{text}");
+        assert!(!text.contains("event: message_stop"),"{text}");
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,96);
+        let stats=ledger.usage_analytics(Some("alice"),30).await.unwrap();
+        assert_eq!(stats["summary"]["failed"],1);
+        body["stream"]=false.into();
+        body["stop_sequences"]=serde_json::json!(["stop"]);
+        let res=client.post(&url).header("x-api-key",&key).json(&body).send().await.unwrap();
+        assert_eq!(res.status(),400);
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,96);
+        let res=client.post(&url).json(&body).send().await.unwrap();
+        assert_eq!(res.status(),401);
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,96);
     }
 
     #[tokio::test]

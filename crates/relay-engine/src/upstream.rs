@@ -770,6 +770,46 @@ impl UpstreamRouter {
         Err(last_err.unwrap_or_else(|| RelayError::UpstreamFailed("no live upstream channel".into())))
     }
 
+    /// Detect an explicitly configured Responses-only route. Mixed protocol pools
+    /// cannot safely select the old Chat path or native Responses by inference.
+    pub fn has_responses_only_channel(&self,model:&ModelConfig,pool:&[LiveChannel])->bool{
+        if pool.is_empty(){
+            self.catalog.find_channel(&model.channel_id).is_some_and(|c|c.provider=="openai_responses")
+        }else{
+            pool.iter().any(|c|c.provider=="openai_responses")
+        }
+    }
+
+    pub async fn open_claude_responses_request(&self,model:&ModelConfig,body:&serde_json::Value,pool:&[LiveChannel])->Result<reqwest::Response,RelayError>{
+        if !self.has_responses_only_channel(model,pool) || pool.iter().any(|c|c.provider!="openai_responses"){
+            return Err(RelayError::InvalidInput("Claude Responses requires a dedicated Responses-only channel pool".into()));
+        }
+        // open_responses_request performs the effective per-channel model mapping
+        // and quota check. Prepare with the resolved upstream model in that path.
+        // Internal dispatch uses a separate function, not a client-controllable wire flag.
+        if pool.is_empty(){
+            let ch=self.catalog.find_channel(&model.channel_id)
+                .ok_or_else(||RelayError::ModelNotFound("Responses channel not configured".into()))?;
+            if self.is_cooled(&ch.id)||!ch.enabled{return Err(RelayError::UpstreamFailed("Responses channel unavailable".into()));}
+            let key=std::env::var(&ch.api_key_env).ok().filter(|s|!s.trim().is_empty())
+                .ok_or_else(||RelayError::UpstreamFailed("Responses channel credential unavailable".into()))?;
+            let payload=relay_protocol::ClaudeResponsesBridge::prepare(body,&Self::resolve_upstream_model(ch,model))?;
+            let mut response=self.send_responses_request((&ch.base_url,&key,&ch.provider),&payload).await?;
+            response.extensions_mut().insert(RouteIdentity{provider:ch.provider.clone(),channel_id:ch.id.clone()});
+            return Ok(response);
+        }
+        for ch in pool{
+            if self.is_cooled(&ch.id){continue;}
+            let effective=apply_channel_mapping(ch,model);
+            let payload=relay_protocol::ClaudeResponsesBridge::prepare(body,&effective.upstream_model)?;
+            if !self.try_consume_channel_quota(ch){continue;}
+            let mut response=self.send_responses_request((&ch.base_url,ch.api_key.expose_secret(),&ch.provider),&payload).await?;
+            response.extensions_mut().insert(RouteIdentity{provider:ch.provider.clone(),channel_id:ch.id.clone()});
+            return Ok(response);
+        }
+        Err(RelayError::UpstreamFailed("no live Claude Responses channel".into()))
+    }
+
     /// Responses native or explicit Chat-only channel. Do not retry potentially accepted requests.
     pub async fn open_responses_request(
         &self,
