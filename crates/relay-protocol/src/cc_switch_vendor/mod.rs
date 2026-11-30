@@ -75,3 +75,6 @@ mod gemini_schema;
 mod gemini_shadow;
 mod streaming_gemini;
 mod transform_gemini;
+
+mod relay_claude_gemini;
+pub use relay_claude_gemini::ClaudeGeminiBridge;

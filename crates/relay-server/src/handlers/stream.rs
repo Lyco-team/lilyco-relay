@@ -243,16 +243,17 @@ fn responses_converted_stream(upstream:reqwest::Response,mut guard:BillingGuard,
 }
 
 /// Explicit Responses-only upstream, translated into Anthropic Messages.
-pub(super) async fn claude_responses_json(upstream:reqwest::Response,mut guard:BillingGuard)->Result<Value,RelayError>{
+pub(super) async fn claude_native_json(upstream:reqwest::Response,mut guard:BillingGuard)->Result<Value,RelayError>{
     guard.set_route(&upstream);
+    let gemini=upstream.extensions().get::<relay_protocol::ClaudeGeminiBridge>().cloned();
     let result=match upstream.json::<Value>().await{
         Ok(raw)=>{
             guard.observe(&raw);
             if guard.usage.upstream.is_none(){
-                guard.usage.chars=raw.get("output").map_or(0,|v|v.to_string().len() as u64);
+                guard.usage.chars=raw.get("output").or_else(||raw.get("candidates")).map_or(0,|v|v.to_string().len() as u64);
             }
-            let status=raw["status"].as_str().map(str::to_owned);
-            let converted=relay_protocol::ClaudeResponsesBridge::finish_json(raw);
+            let status=if gemini.is_some(){Some(if raw.pointer("/candidates/0/finishReason").and_then(Value::as_str)==Some("MAX_TOKENS"){"incomplete"}else{"completed"}.to_string())}else{raw["status"].as_str().map(str::to_owned)};
+            let converted=if let Some(bridge)=gemini{bridge.finish_json(raw)}else{relay_protocol::ClaudeResponsesBridge::finish_json(raw)};
             guard.set_outcome(match (&converted,status.as_deref()){
                 (Ok(_),Some("completed"))=>RequestOutcome::Success,
                 (Ok(_),Some("incomplete"))=>RequestOutcome::Incomplete,
@@ -267,6 +268,114 @@ pub(super) async fn claude_responses_json(upstream:reqwest::Response,mut guard:B
     };
     guard.settle().await?;
     result
+}
+
+pub(super) fn claude_gemini_stream(upstream:reqwest::Response,mut guard:BillingGuard)->Response{
+    guard.set_route(&upstream);
+    let bridge=upstream.extensions().get::<relay_protocol::ClaudeGeminiBridge>().cloned();
+    let stream=async_stream::stream!{
+        let mut end=None;
+        let mut stopped=false;
+        let mut failed=false;
+        // The raw source borrows the guard; every upstream usage snapshot is
+        // accounted before conversion. Scope ends before terminal settlement.
+        if let Some(bridge)=bridge{
+            let billing=&mut guard;
+            let usage_snapshot=std::sync::Mutex::new(Value::Null);
+            let usage_ref=&usage_snapshot;
+            let raw=async_stream::stream!{
+                let mut es=upstream.bytes_stream().eventsource();
+                let mut bytes=0usize;
+                let mut terminal=false;
+                let mut usage=serde_json::Map::new();
+                let mut text=String::new();
+                let mut tool_chars=0u64;
+                while let Some(item)=es.next().await{
+                    let Ok(ev)=item else{yield Err(std::io::Error::other("Gemini SSE transport"));return;};
+                    if ev.data.trim()=="[DONE]"{break;}
+                    bytes=bytes.saturating_add(ev.data.len());
+                    let Ok(mut value)=serde_json::from_str::<Value>(&ev.data) else{yield Err(std::io::Error::other("Gemini SSE JSON"));return;};
+                    let Ok(finished)=relay_protocol::ClaudeGeminiBridge::validate_chunk(&value) else{yield Err(std::io::Error::other("Gemini SSE event"));return;};
+                    if bytes>16*1024*1024{yield Err(std::io::Error::other("Gemini SSE budget"));return;}
+                    // The native stream may emit one trailing usage-only frame.
+                    if terminal&&value["candidates"].as_array().is_some_and(|a|!a.is_empty()){
+                        yield Err(std::io::Error::other("Gemini event after terminal"));return;
+                    }
+                    terminal|=finished;
+                    if let Some(metadata)=value["usageMetadata"].as_object(){
+                        for name in ["promptTokenCount","totalTokenCount","cachedContentTokenCount","candidatesTokenCount","thoughtsTokenCount"]{
+                            if let Some(n)=metadata.get(name).and_then(|v|v.as_u64().or_else(||v.as_str()?.parse::<u64>().ok())){
+                                usage.insert(name.into(),n.into());
+                            }
+                        }
+                        value["usageMetadata"]=Value::Object(usage.clone());
+                    }
+                    let measured=relay_protocol::ClaudeGeminiBridge::anthropic_usage(&value);
+                    if !measured.is_null(){
+                        if let Ok(mut snapshot)=usage_ref.lock(){*snapshot=measured;}
+                    }
+                    billing.observe(&value);
+                    // The original converter handles cumulative snapshots. Match
+                    // its text delta heuristic for estimated billing, and use a
+                    // maximum tool snapshot rather than charging duplicates.
+                    if let Some(parts)=value.pointer("/candidates/0/content/parts").and_then(Value::as_array){
+                        let incoming=parts.iter().filter_map(|p|p["text"].as_str()).collect::<String>();
+                        let incoming_tools=parts.iter().filter_map(|p|p.get("functionCall")).map(|f|f.to_string().len() as u64).sum::<u64>();
+                        if incoming.starts_with(&text){text=incoming;}else{text.push_str(&incoming);}
+                        tool_chars=tool_chars.max(incoming_tools);
+                        billing.usage.chars=(text.len() as u64).saturating_add(tool_chars);
+                        if billing.usage.chars>0 && billing.observation.metrics.timing.first_token_ms.is_none(){billing.observation.metrics.timing.first_token_ms=Some(billing.observation.started.elapsed().as_millis() as u64);}
+                    }
+                    yield Ok::<_,std::io::Error>(axum::body::Bytes::from(format!("data: {value}\n\n")));
+                }
+                if !terminal{yield Err(std::io::Error::other("Gemini SSE truncated"));}
+            };
+            let converted=bridge.stream(raw);
+            futures_util::pin_mut!(converted);
+            while let Some(item)=converted.next().await{
+                let Ok(frame)=item else{failed=true;break;};
+                let Ok(text)=std::str::from_utf8(&frame) else{failed=true;break;};
+                let Some(data)=text.lines().find_map(|s|s.strip_prefix("data: ")) else{failed=true;break;};
+                let Ok(mut value)=serde_json::from_str::<Value>(data) else{failed=true;break;};
+                match value["type"].as_str(){
+                    Some("message_delta")=>{
+                        value["usage"]=usage_snapshot.lock().map(|v|v.clone()).unwrap_or(Value::Null);
+                        end=Some(value);
+                    },
+                    Some("message_stop")=>{stopped=true;break;},
+                    Some("error")|None=>{failed=true;break;},
+                    Some(kind)=>{
+                        let kind=kind.to_owned();
+                        if kind=="message_start"{
+                            value["message"]["usage"]=usage_snapshot.lock().map(|v|v.clone()).unwrap_or(Value::Null);
+                            value["message"]["content"]=json!([]);
+                            value["message"]["stop_reason"]=Value::Null;
+                            value["message"]["stop_sequence"]=Value::Null;
+                        }
+                        yield Ok::<Event,Infallible>(Event::default().event(kind).data(value.to_string()));
+                    }
+                }
+            }
+        }
+        if stopped&&!failed{
+            if let Some(mut value)=end{
+                if !guard.observation.metrics.usage.reported{value["usage"]=Value::Null;}
+                guard.set_outcome(if value["delta"]["stop_reason"]=="max_tokens"{RequestOutcome::Incomplete}else{RequestOutcome::Success});
+                if guard.settle().await.is_ok(){
+                    yield Ok::<Event,Infallible>(Event::default().event("message_delta").data(value.to_string()));
+                    yield Ok::<Event,Infallible>(Event::default().event("message_stop").data(json!({"type":"message_stop"}).to_string()));
+                    return;
+                }
+            }
+        }
+        guard.set_outcome(RequestOutcome::Failed);
+        let _=guard.settle().await;
+        yield Ok::<Event,Infallible>(Event::default().event("error").data(json!({"type":"error","error":{"type":"api_error","message":"Gemini stream failed or truncated"}}).to_string()));
+    };
+    let mut resp=Sse::new(stream).keep_alive(KeepAlive::default()).into_response();
+    resp.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("no-cache"));
+    resp.headers_mut().insert("x-accel-buffering",HeaderValue::from_static("no"));
+    resp
 }
 
 pub(super) fn claude_responses_stream(upstream:reqwest::Response,mut guard:BillingGuard)->Response{

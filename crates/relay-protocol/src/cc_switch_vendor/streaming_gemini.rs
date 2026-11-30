@@ -236,13 +236,13 @@ fn encode_sse(event_name: &str, payload: &Value) -> Bytes {
     ))
 }
 
-pub fn create_anthropic_sse_stream_from_gemini<E: std::error::Error + Send + 'static>(
-    stream: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
+pub fn create_anthropic_sse_stream_from_gemini<'a, E: std::error::Error + Send + 'static>(
+    stream: impl Stream<Item = Result<Bytes, E>> + Send + 'a,
     shadow_store: Option<Arc<GeminiShadowStore>>,
     provider_id: Option<String>,
     session_id: Option<String>,
     tool_schema_hints: Option<AnthropicToolSchemaHints>,
-) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
+) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'a {
     convert_gemini_stream(
         stream,
         shadow_store,
@@ -253,14 +253,14 @@ pub fn create_anthropic_sse_stream_from_gemini<E: std::error::Error + Send + 'st
     )
 }
 
-fn convert_gemini_stream<E: std::error::Error + Send + 'static>(
-    stream: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
+fn convert_gemini_stream<'a, E: std::error::Error + Send + 'static>(
+    stream: impl Stream<Item = Result<Bytes, E>> + Send + 'a,
     shadow_store: Option<Arc<GeminiShadowStore>>,
     provider_id: Option<String>,
     session_id: Option<String>,
     tool_schema_hints: Option<AnthropicToolSchemaHints>,
     mut sse: SseBuffer,
-) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
+) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'a {
     async_stream::stream! {
         let mut message_id: Option<String> = None;
         let mut current_model: Option<String> = None;

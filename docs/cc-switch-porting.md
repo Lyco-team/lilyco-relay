@@ -14,7 +14,7 @@ MIT 许可与版权：third_party/cc-switch/LICENSE。参考源码位于 ~/code/
 | providers/codex_chat_history.rs、codex_chat_tool_history.rs、codex_compaction.rs | 后两项已移植内核，历史持久化待移植 | 先解决租户、会话和历史存储隔离 |
 | providers/codex_responses_arguments.rs、codex_responses_sse.rs | SSE 内核已移植；arguments 待评估 | 审核重复 JSON 键策略、流式状态机 |
 | providers/transform_codex_anthropic.rs、streaming_codex_anthropic.rs、transform_responses.rs、streaming_responses.rs | 四个内核及原版测试已移植；双向 stateless HTTP 已接入 | anthropic_native 与 openai_responses 显式渠道；签名 Thinking 和真实渠道验收待完成 |
-| providers/transform_gemini.rs、streaming_gemini.rs、gemini_schema.rs、gemini_shadow.rs | 四个内核及原测试已移植 | HTTP 接入待完成；禁止在未建立租户与会话隔离之前开放 shadow 签名缓存 |
+| providers/transform_gemini.rs、streaming_gemini.rs、gemini_schema.rs、gemini_shadow.rs | 四个内核及原测试已移植；Claude → Gemini 原生 HTTP 已接入 | 显式 gemini_native 渠道；签名缓存与 Codex 原生路径仍待接入 |
 | providers/transform_codex_chat_gemini_schema.rs、transform_codex_chat_moonshot_schema.rs、transform_codex_responses_* | 待移植 | 按厂商问题及原测试逐项评估 |
 | sse.rs、content_encoding.rs、json_canonical.rs、error_mapper.rs、media_sanitizer.rs、tool_media.rs | SSE、canonical、tool_media 已移植；其余待评估 | 优先独立纯模块；保留已有成熟依赖及严格校验 |
 | usage/calculator.rs、usage/logger.rs、handler_config.rs | 部分等价、待复用 | 保留独立多租户账本；上游真实成本与销售价格区分 |
@@ -91,3 +91,12 @@ MIT 许可与版权：third_party/cc-switch/LICENSE。参考源码位于 ~/code/
 - These are isolated pure conversion modules, not an enabled native Gemini HTTP route. The desktop shadow cache uses provider/session keys only; do not enable it in Relay without tenant/API-key/channel provenance, bounded memory, isolation and expiry tests. The upstream skip-thought-signature placeholder must not be used to bypass validation in Relay. Gemini SSE core emits closing events on EOF; add a verified finish reason and sanitized error boundary before routing real requests. Preserve raw usage snapshots and billing, and reject unsupported state/media instead of silently discarding it. Existing gemini_openai routes unchanged.
 
 - Full workspace: 748 default tests passed, 1 optional Codex CLI test ignored. No Web changes or dev rollout.
+
+## Gemini native HTTP: Claude stateless path
+
+- Admin provider gemini_native explicitly routes /v1/messages to Gemini generateContent or streamGenerateContent?alt=sse; reuse existing native URL/model normalization, x-goog-api-key, per-channel quota, mapping, cooldown and shared prehold/BillingGuard. No retry after possibly accepted request. Mixed protocol pools rejected on this path; gemini_openai unchanged. No new dependencies.
+- Reuse CC Switch schema hints, stateless request/JSON/SSE converters. Keep strict typed Anthropic request validation, tool/result counts and bounded model path. Reject active Thinking, signed history, strict tools, unsupported parallel-tool disabling, unsupported explicit thinking-off, top_k/output_config/effort and generated skip signature placeholder; no shadow cache enabled. Default model reasoning may be internal; do not expose hidden thought or claim genuine signatures. Image conversion exists but no live image verification. Full Codex → native Gemini remains pending.
+- Require supported upstream finish reason or explicit safety block, reject unsupported candidate/part shape and post-terminal candidate content, 16 MiB cumulative SSE data budget. Upstream CC Switch converter borrows raw source, allowing source usage observation before conversion and cancellation-safe guard ownership. Settle before message_delta/message_stop; truncated stream emits sanitized error. Raw Gemini cumulative usage fields are merged, not summed, including trailing usage-only events and numeric string counts. Client fresh input = inclusive prompt minus cache hit; output = total minus prompt, including thinking. Unknown usage is null, estimated fallback tracked by ledger. The estimated text/tool size heuristic is not an exact tokenizer. Tools remain buffered until end (upstream ordering behavior).
+- Mock HTTP regression covers native path/header, synthesized tool ID replay, JSON/SSE, split usage, cache, wallet and truncation. No live provider request, no deployment. Rollback: revert the stage commit on isolated worktree.
+
+- Verification: 716 protocol tests and 751 default workspace tests passed; one optional Codex CLI smoke test ignored. Cargo check and clippy passed (warnings remain); TypeScript/Vite build passed (large bundle warnings remain).

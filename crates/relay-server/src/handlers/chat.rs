@@ -279,14 +279,15 @@ pub async fn api_anthropic_messages(
             Ok(pool)=>pool,
             Err(e)=>return st.err_response(&headers,e),
         };
-        if st.router.has_responses_only_channel(&model,&pool){
+        if st.router.claude_native_provider(&model,&pool).is_some(){
             let (model,mut guard)=match reserve_chat_pipeline(&st,&ip,&headers,&chat_req).await{
                 Ok(value)=>value,
                 Err(e)=>return st.err_response(&headers,e),
             };
-            return match st.router.open_claude_responses_request(&model,&body,&pool).await{
+            return match st.router.open_claude_native_request(&model,&body,&pool).await{
+                Ok(resp) if chat_req.stream && resp.extensions().get::<relay_protocol::ClaudeGeminiBridge>().is_some()=>super::stream::claude_gemini_stream(resp,guard),
                 Ok(resp) if chat_req.stream=>super::stream::claude_responses_stream(resp,guard),
-                Ok(resp)=>match super::stream::claude_responses_json(resp,guard).await{
+                Ok(resp)=>match super::stream::claude_native_json(resp,guard).await{
                     Ok(value)=>Json(value).into_response(),
                     Err(e)=>st.err_response(&headers,e),
                 },

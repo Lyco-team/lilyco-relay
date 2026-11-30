@@ -15,7 +15,7 @@ fn upstream() -> RelayError {
     RelayError::UpstreamFailed("invalid Responses upstream event".into())
 }
 
-fn validate_message_blocks(body: &Value) -> Result<(), RelayError> {
+pub(super) fn validate_message_blocks(body: &Value) -> Result<(), RelayError> {
     for message in body["messages"].as_array().ok_or_else(invalid)? {
         if let Some(blocks) = message["content"].as_array() {
             for block in blocks {

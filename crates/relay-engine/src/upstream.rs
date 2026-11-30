@@ -772,17 +772,18 @@ impl UpstreamRouter {
 
     /// Detect an explicitly configured Responses-only route. Mixed protocol pools
     /// cannot safely select the old Chat path or native Responses by inference.
-    pub fn has_responses_only_channel(&self,model:&ModelConfig,pool:&[LiveChannel])->bool{
+    pub fn claude_native_provider(&self,model:&ModelConfig,pool:&[LiveChannel])->Option<&str>{
         if pool.is_empty(){
-            self.catalog.find_channel(&model.channel_id).is_some_and(|c|c.provider=="openai_responses")
+            self.catalog.find_channel(&model.channel_id).and_then(|c|match c.provider.as_str(){"openai_responses"=>Some("openai_responses"),"gemini_native"=>Some("gemini_native"),_=>None})
         }else{
-            pool.iter().any(|c|c.provider=="openai_responses")
+            pool.iter().find_map(|c|match c.provider.as_str(){"openai_responses"=>Some("openai_responses"),"gemini_native"=>Some("gemini_native"),_=>None})
         }
     }
 
-    pub async fn open_claude_responses_request(&self,model:&ModelConfig,body:&serde_json::Value,pool:&[LiveChannel])->Result<reqwest::Response,RelayError>{
-        if !self.has_responses_only_channel(model,pool) || pool.iter().any(|c|c.provider!="openai_responses"){
-            return Err(RelayError::InvalidInput("Claude Responses requires a dedicated Responses-only channel pool".into()));
+    pub async fn open_claude_native_request(&self,model:&ModelConfig,body:&serde_json::Value,pool:&[LiveChannel])->Result<reqwest::Response,RelayError>{
+        let provider=self.claude_native_provider(model,pool).ok_or_else(||RelayError::InvalidInput("missing Claude native channel".into()))?;
+        if pool.iter().any(|c|c.provider!=provider){
+            return Err(RelayError::InvalidInput("Claude native conversion requires a dedicated protocol channel pool".into()));
         }
         // open_responses_request performs the effective per-channel model mapping
         // and quota check. Prepare with the resolved upstream model in that path.
@@ -793,21 +794,44 @@ impl UpstreamRouter {
             if self.is_cooled(&ch.id)||!ch.enabled{return Err(RelayError::UpstreamFailed("Responses channel unavailable".into()));}
             let key=std::env::var(&ch.api_key_env).ok().filter(|s|!s.trim().is_empty())
                 .ok_or_else(||RelayError::UpstreamFailed("Responses channel credential unavailable".into()))?;
-            let payload=relay_protocol::ClaudeResponsesBridge::prepare(body,&Self::resolve_upstream_model(ch,model))?;
-            let mut response=self.send_responses_request((&ch.base_url,&key,&ch.provider),&payload).await?;
+            let mut response=self.send_claude_native((&ch.base_url,&key,&ch.provider),body,&Self::resolve_upstream_model(ch,model)).await?;
             response.extensions_mut().insert(RouteIdentity{provider:ch.provider.clone(),channel_id:ch.id.clone()});
             return Ok(response);
         }
         for ch in pool{
             if self.is_cooled(&ch.id){continue;}
             let effective=apply_channel_mapping(ch,model);
-            let payload=relay_protocol::ClaudeResponsesBridge::prepare(body,&effective.upstream_model)?;
             if !self.try_consume_channel_quota(ch){continue;}
-            let mut response=self.send_responses_request((&ch.base_url,ch.api_key.expose_secret(),&ch.provider),&payload).await?;
+            let mut response=self.send_claude_native((&ch.base_url,ch.api_key.expose_secret(),&ch.provider),body,&effective.upstream_model).await?;
             response.extensions_mut().insert(RouteIdentity{provider:ch.provider.clone(),channel_id:ch.id.clone()});
             return Ok(response);
         }
         Err(RelayError::UpstreamFailed("no live Claude Responses channel".into()))
+    }
+
+
+    async fn send_claude_native(&self,route:(&str,&str,&str),body:&serde_json::Value,model:&str)->Result<reqwest::Response,RelayError>{
+        let (base,key,provider)=route;
+        if provider=="openai_responses"{
+            let payload=relay_protocol::ClaudeResponsesBridge::prepare(body,model)?;
+            return self.send_responses_request(route,&payload).await;
+        }
+        let model=crate::gemini_adapter::clean_model_id(model);
+        if model.is_empty()||!model.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')){
+            return Err(RelayError::InvalidInput("invalid Gemini model path".into()));
+        }
+        let (payload,bridge)=relay_protocol::ClaudeGeminiBridge::prepare(body,&model)?;
+        let root=crate::gemini_adapter::native_v1beta_root(base);
+        let streaming=body["stream"]==true;
+        let method=if streaming{"streamGenerateContent?alt=sse"}else{"generateContent"};
+        let mut response=self.client.post(format!("{root}/models/{model}:{method}")).header("x-goog-api-key",key).json(&payload).send().await
+            .map_err(|_|RelayError::UpstreamFailed("Gemini upstream connection failed".into()))?;
+        if !response.status().is_success(){return Err(RelayError::UpstreamFailed(format!("Gemini upstream HTTP {}",response.status().as_u16())));}
+        if streaming&&!response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v|v.to_str().ok()).is_some_and(|v|v.starts_with("text/event-stream")){
+            return Err(RelayError::UpstreamFailed("Gemini upstream did not return SSE".into()));
+        }
+        response.extensions_mut().insert(bridge);
+        Ok(response)
     }
 
     /// Responses native or explicit Chat-only channel. Do not retry potentially accepted requests.
