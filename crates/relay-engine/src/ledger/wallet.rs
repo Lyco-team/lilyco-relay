@@ -2,7 +2,7 @@ use base64::Engine as _;
 use ring::rand::{SecureRandom, SystemRandom};
 
 use relay_core::{
-    KeyIssueReq, KeyScope, KeyUpdateReq, ModelUsageBreakdown, RelayError, ResellKeyBatchReq,
+    KeyFallbackReq, KeyIssueReq, KeyScope, KeyUpdateReq, ModelUsageBreakdown, RelayError, ResellKeyBatchReq,
     TokenUsage, UsageLogItem,
 };
 
@@ -12,7 +12,44 @@ use super::{
 };
 use crate::query;
 
+fn decode_fallback_models(raw: &str) -> Result<Vec<String>, RelayError> {
+    let models = serde_json::from_str(raw)
+        .map_err(|_| RelayError::Storage("invalid key fallback policy".into()))?;
+    let policy = KeyFallbackReq { models };
+    policy.validate().map_err(|_| RelayError::Storage("invalid key fallback policy".into()))?;
+    Ok(policy.models)
+}
+
 impl RelayLedger {
+    /// Only the active key's authenticated owner can edit its explicit fallback list.
+    pub async fn set_key_fallback(&self, username: &str, key_id: &str, req: &KeyFallbackReq) -> Result<(), RelayError> {
+        req.validate()?;
+        let owner = username.trim().to_ascii_lowercase();
+        let mut rows = self.conn.query(
+            "SELECT allowed_models FROM relay_keys WHERE id = ?1 AND username = ?2 AND active = 1",
+            (key_id, owner.as_str()),
+        ).await.map_err(map_db)?;
+        let Some(row) = rows.next().await.map_err(map_db)? else {
+            return Err(RelayError::ModelNotFound("active key not found".into()));
+        };
+        let allowed = col_str(&row, 0);
+        if !allowed.is_empty() && req.models.iter().any(|candidate| !allowed.split(',').any(|m| m.trim() == candidate)) {
+            return Err(RelayError::Forbidden("fallback model outside key scope".into()));
+        }
+        drop(rows);
+        let encoded = serde_json::to_string(&req.models)
+            .map_err(|_| RelayError::Storage("unable to encode key fallback policy".into()))?;
+        let changed = self.conn.execute(
+            "INSERT OR REPLACE INTO relay_key_fallback (key_id, models_json)
+             SELECT id, ?1 FROM relay_keys WHERE id = ?2 AND username = ?3 AND active = 1",
+            (encoded.as_str(), key_id, owner.as_str()),
+        ).await.map_err(map_db)?;
+        if changed == 0 {
+            return Err(RelayError::ModelNotFound("active key not found".into()));
+        }
+        Ok(())
+    }
+
 
     /// Sync user from dev.lain42.top portal: ONLY real paid balance updates `paid_credits`!
     pub async fn sync_portal_wallet(
@@ -94,6 +131,7 @@ impl RelayLedger {
             username: u,
             quota_limit: req.quota_limit,
             used_credits: 0,
+            fallback_models: Vec::new(),
         };
         Ok((secret, rec))
     }
@@ -103,7 +141,7 @@ impl RelayLedger {
         let mut rows = self
             .conn
             .query(
-                "SELECT id, username, quota_limit, used_credits FROM relay_keys WHERE username = ?1 AND active = 1 ORDER BY created_unix DESC",
+                "SELECT k.id, k.username, k.quota_limit, k.used_credits, COALESCE(f.models_json, '[]') FROM relay_keys k LEFT JOIN relay_key_fallback f ON f.key_id = k.id WHERE k.username = ?1 AND k.active = 1 ORDER BY k.created_unix DESC",
                 [u.as_str()],
             )
             .await
@@ -115,6 +153,7 @@ impl RelayLedger {
                 username: col_str(&row, 1),
                 quota_limit: col_u64(&row, 2),
                 used_credits: col_u64(&row, 3),
+                fallback_models: decode_fallback_models(&col_str(&row, 4))?,
             });
         }
         Ok(out)
@@ -163,7 +202,7 @@ impl RelayLedger {
         let mut rows = self
             .conn
             .query(
-                "SELECT id, username, quota_limit, used_credits, allowed_models, active, allowed_ips, expired_unix FROM relay_keys WHERE key_hash = ?1",
+                "SELECT k.id, k.username, k.quota_limit, k.used_credits, k.allowed_models, k.active, k.allowed_ips, k.expired_unix, COALESCE(f.models_json, '[]') FROM relay_keys k LEFT JOIN relay_key_fallback f ON f.key_id = k.id WHERE k.key_hash = ?1",
                 [key_hash.as_str()],
             )
             .await
@@ -188,6 +227,7 @@ impl RelayLedger {
                 username: col_str(&row, 1),
                 quota_limit: col_u64(&row, 2),
                 used_credits: col_u64(&row, 3),
+                fallback_models: decode_fallback_models(&col_str(&row, 8))?,
             },
             allowed_ips: col_str(&row, 6),
             expired_unix: exp,

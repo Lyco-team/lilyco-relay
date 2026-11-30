@@ -116,6 +116,13 @@ pub struct ModelConfig {
 }
 
 impl ModelConfig {
+    /// The fallback feature only uses pinned, zero-priced token aliases.
+    pub fn is_free_fallback_candidate(&self) -> bool {
+        self.id.starts_with("free:") && self.allow_free
+            && self.input_per_m == 0 && self.output_per_m == 0
+            && self.billing_mode == BillingMode::Token && self.unit_credits == 0
+    }
+
     /// Compute fixed/unit credits for non-token endpoints (`per_call` / `per_second`).
     pub fn compute_fixed_cost(&self, units: u64) -> u64 {
         if self.allow_free {

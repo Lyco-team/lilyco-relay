@@ -24,13 +24,14 @@ pub struct UserWallet {
     pub affiliate_credits: u64,
 }
 
-/// Active API key metadata (4 fields, Rule of 4).
+/// Active API key metadata; external API record includes its explicit fallback policy.
 #[derive(Debug, Clone, Serialize)]
 pub struct ApiKeyRecord {
     pub id: String,
     pub username: String,
     pub quota_limit: u64,
     pub used_credits: u64,
+    pub fallback_models: Vec<String>,
 }
 
 /// Extended key access policy (<= 4 fields, Rule of 4).
@@ -169,6 +170,10 @@ impl RelayLedger {
                 allowed_models TEXT NOT NULL DEFAULT '',
                 active INTEGER NOT NULL DEFAULT 1,
                 created_unix INTEGER NOT NULL
+            )",
+            "CREATE TABLE IF NOT EXISTS relay_key_fallback (
+                key_id TEXT PRIMARY KEY,
+                models_json TEXT NOT NULL DEFAULT '[]'
             )",
             "CREATE TABLE IF NOT EXISTS relay_usage_logs (
                 id TEXT PRIMARY KEY,

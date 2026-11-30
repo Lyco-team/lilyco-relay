@@ -326,9 +326,8 @@ mod tests {
         spawn_test_relay_with_provider("openai_compat","gemini-2.5-flash").await
     }
 
-    async fn spawn_test_relay_with_provider(provider:&str,upstream_model:&str) -> (SocketAddr,RelayLedger,String) {
-        let up_url = spawn_mock_upstream().await;
-        let cfg = GatewayConfig {
+    fn fixture_gateway_config() -> GatewayConfig {
+        GatewayConfig {
             server: ServerSection {
                 bind: "127.0.0.1:0".into(),
                 public_url: "http://127.0.0.1".into(),
@@ -353,7 +352,12 @@ mod tests {
                 require_paid_wallet: true,
                 affiliate_rate_bps: 1500,
             },
-        };
+        }
+    }
+
+    async fn spawn_test_relay_with_provider(provider:&str,upstream_model:&str) -> (SocketAddr,RelayLedger,String) {
+        let up_url = spawn_mock_upstream().await;
+        let cfg = fixture_gateway_config();
         let catalog = ModelsCatalog {
             channels: vec![ChannelConfig {
                 id: "mock-gemini".into(),
@@ -575,6 +579,162 @@ mod tests {
         assert_eq!(events.iter().filter(|e| e["type"] == "message_stop").count(), 1);
         assert_eq!(ledger.dashboard_stats().await.unwrap().total_requests, 1);
         assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits, 99);
+    }
+
+    // Independent mock channels, zero-rate models and a synthetic scoped key.
+    async fn free_fallback_fixture() -> (SocketAddr, RelayLedger, String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use serde_json::json;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let mock = Router::new()
+            .route("/fixture-portal", axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                match headers.get("authorization").and_then(|v| v.to_str().ok()) {
+                    Some("Bearer fixture-alice") => axum::Json(json!({"username":"alice","points_balance":100})).into_response(),
+                    Some("Bearer fixture-bob") => axum::Json(json!({"username":"bob","points_balance":0})).into_response(),
+                    _ => (axum::http::StatusCode::UNAUTHORIZED, axum::Json(json!({"ok":false}))).into_response(),
+                }
+            }))
+            .route("/primary/chat/completions", post(|| async { axum::http::StatusCode::TOO_MANY_REQUESTS }))
+            .route("/backup/chat/completions", post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let count = count.clone();
+                async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(body["model"], "backup-upstream");
+                    if body["stream"] == true {
+                        let frames = [
+                            json!({"id":"fixture","model":"backup-upstream","choices":[{"index":0,"delta":{"role":"assistant","content":"fallback works"},"finish_reason":"stop"}]}),
+                            json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":8}}),
+                        ];
+                        let wire = frames.iter().map(|v|format!("data: {v}\n\n")).collect::<String>()+"data: [DONE]\n\n";
+                        return ([("content-type","text/event-stream")],wire).into_response();
+                    }
+                    axum::Json(json!({"id":"fixture","model":"backup-upstream","choices":[{"message":{"role":"assistant","content":"fallback works"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":8}})).into_response()
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap(); });
+        let ledger = RelayLedger::open(":memory:").await.unwrap();
+        let mut models = Vec::new();
+        for (id, upstream) in [("primary","primary-upstream"),("backup","backup-upstream")] {
+            let model = format!("free:{id}");
+            ledger.upsert_channel(&relay_core::ChannelUpsertReq {
+                id:id.into(),provider:"openai_compat".into(),
+                endpoint:relay_core::ChannelEndpoint{name:id.into(),base_url:format!("{base}/{id}"),
+                    api_key:"fixture-only".into(),policy:Default::default()},
+                routing:relay_core::ChannelRouting{models:vec![model.clone()],priority:100,weight:100,enabled:true}
+            }).await.unwrap();
+            models.push(ModelConfig{id:model,channel_id:id.into(),upstream_model:upstream.into(),
+                input_per_m:0,output_per_m:0,allow_free:true,billing_mode:relay_core::BillingMode::Token,unit_credits:0});
+        }
+        ledger.sync_portal_wallet("alice",100).await.unwrap();
+        let (key, _) = ledger.issue_key("alice",&KeyIssueReq{name:"fallback-fixture".into(),quota_limit:100,rpm_limit:60,
+            scope:KeyScope{allowed_models:vec!["free:primary".into(),"free:backup".into()],..Default::default()}}).await.unwrap();
+        let mut cfg=fixture_gateway_config();
+        cfg.server.portal_verify_url=format!("{base}/fixture-portal");
+        let state=AppState {
+            runtime:Arc::new(RuntimeBundle{cfg:cfg.clone(),i18n:I18nBundle::default(),admin_key:"fixture-admin".into(),portal_client:reqwest::Client::new()}),
+            risk:Arc::new(RiskEngine::new(&cfg.risk,&cfg.security)),ledger:ledger.clone(),
+            router:Arc::new(UpstreamRouter::new(ModelsCatalog{channels:vec![],models}).unwrap()),
+        };
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr=listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener,build_app(state).into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+        });
+        (addr,ledger,key,calls)
+    }
+
+    #[tokio::test]
+    async fn free_fallback_default_disabled_then_explicit_opt_in() {
+        use std::sync::atomic::Ordering;
+        use serde_json::json;
+        let (addr,ledger,key,calls)=free_fallback_fixture().await;
+        let url=format!("http://{addr}/v1/chat/completions");
+        let client=reqwest::Client::new();
+        let request=json!({"model":"free:primary","messages":[{"role":"user","content":"fixture"}]});
+        let record=ledger.verify_api_key(&key,"free:primary").await.unwrap().record;
+        assert!(record.fallback_models.is_empty());
+        let resp=client.post(&url).bearer_auth(&key).json(&request).send().await.unwrap();
+        assert_eq!(resp.status(),502);
+        assert_eq!(calls.load(Ordering::SeqCst),0);
+        let policy=relay_core::KeyFallbackReq{models:vec!["free:backup".into()]};
+        assert!(ledger.set_key_fallback("bob",&record.id,&policy).await.is_err());
+        assert!(ledger.set_key_fallback("alice",&record.id,&relay_core::KeyFallbackReq{models:vec!["free:outside-scope".into()]}).await.is_err());
+        assert!(ledger.set_key_fallback("alice",&record.id,&relay_core::KeyFallbackReq{models:vec!["paid-model".into()]}).await.is_err());
+        ledger.set_key_fallback("alice",&record.id,&policy).await.unwrap();
+        assert_eq!(ledger.list_keys("alice").await.unwrap()[0].fallback_models,policy.models);
+        let resp=client.post(&url).bearer_auth(&key).json(&request).send().await.unwrap();
+        assert_eq!(resp.status(),200);
+        let body:serde_json::Value=resp.json().await.unwrap();
+        assert_eq!(body["model"],"free:backup");
+        assert_eq!(body["choices"][0]["message"]["content"],"fallback works");
+        assert_eq!(calls.load(Ordering::SeqCst),1);
+        let stats=ledger.dashboard_stats().await.unwrap();
+        assert_eq!(stats.total_requests,2);
+        assert_eq!(stats.total_credits_charged,0);
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,100);
+        let logs=ledger.list_usage("alice").await.unwrap();
+        assert!(logs.iter().any(|row|row.model=="free:backup" && row.completion_tokens==8));
+        ledger.set_key_fallback("alice",&record.id,&relay_core::KeyFallbackReq::default()).await.unwrap();
+        assert!(ledger.verify_api_key(&key,"free:primary").await.unwrap().record.fallback_models.is_empty());
+    }
+
+    #[tokio::test]
+    async fn free_fallback_stream_and_structured_request_boundary() {
+        use std::sync::atomic::Ordering;
+        use serde_json::json;
+        let (addr,ledger,key,calls)=free_fallback_fixture().await;
+        let record=ledger.verify_api_key(&key,"free:primary").await.unwrap().record;
+        ledger.set_key_fallback("alice",&record.id,&relay_core::KeyFallbackReq{models:vec!["free:backup".into()]}).await.unwrap();
+        let client=reqwest::Client::new();
+        let url=format!("http://{addr}/v1/chat/completions");
+        let mut request=json!({"model":"free:primary","stream":true,"messages":[{"role":"user","content":"fixture"}]});
+        request["response_format"]=json!({"type":"json_schema","json_schema":{"name":"fixture","schema":{"type":"object"},"strict":true}});
+        let resp=client.post(&url).bearer_auth(&key).json(&request).send().await.unwrap();
+        assert_eq!(resp.status(),502);
+        assert_eq!(calls.load(Ordering::SeqCst),0);
+        request.as_object_mut().unwrap().remove("response_format");
+        let resp=client.post(&url).bearer_auth(&key).json(&request).send().await.unwrap();
+        assert_eq!(resp.status(),200);
+        let wire=resp.text().await.unwrap();
+        assert!(wire.contains("fallback works"),"{wire}");
+        assert!(wire.contains("data: [DONE]"),"{wire}");
+        assert_eq!(calls.load(Ordering::SeqCst),1);
+        let stats=ledger.dashboard_stats().await.unwrap();
+        assert_eq!(stats.total_requests,2);
+        assert_eq!(stats.total_credits_charged,0);
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,100);
+        assert!(ledger.list_usage("alice").await.unwrap().iter().any(|row|row.model=="free:backup" && row.completion_tokens==8));
+    }
+
+    #[tokio::test]
+    async fn free_fallback_http_policy_save_and_direct_429() {
+        use serde_json::json;
+        use std::sync::atomic::Ordering;
+        let (addr,ledger,key,calls)=free_fallback_fixture().await;
+        let record=ledger.verify_api_key(&key,"free:primary").await.unwrap().record;
+        let client=reqwest::Client::new();
+        let url=format!("http://{addr}/api/v1/keys/{}/fallback",record.id);
+        let policy=json!({"models":["free:backup"]});
+        let response=client.put(&url).bearer_auth("fixture-bob").json(&policy).send().await.unwrap();
+        assert_eq!(response.status(),404);
+        let response=client.put(&url).bearer_auth("fixture-alice").json(&json!({"models":["free:unknown"]})).send().await.unwrap();
+        assert_eq!(response.status(),400);
+        let response=client.put(&url).bearer_auth("fixture-alice").json(&policy).send().await.unwrap();
+        assert_eq!(response.status(),200);
+        assert_eq!(response.json::<serde_json::Value>().await.unwrap()["fallback_models"],policy["models"]);
+        let response=client.post(format!("http://{addr}/v1/chat/completions")).bearer_auth(&key)
+            .json(&json!({"model":"free:primary","messages":[{"role":"user","content":"fixture"}]})).send().await.unwrap();
+        assert_eq!(response.status(),200);
+        assert_eq!(response.json::<serde_json::Value>().await.unwrap()["model"],"free:backup");
+        assert_eq!(calls.load(Ordering::SeqCst),1);
+        assert_eq!(ledger.dashboard_stats().await.unwrap().total_requests,1);
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,100);
+        let response=client.put(&url).bearer_auth("fixture-alice").json(&json!({"models":[]})).send().await.unwrap();
+        assert_eq!(response.status(),200);
+        assert!(ledger.list_keys("alice").await.unwrap()[0].fallback_models.is_empty());
     }
 
     #[tokio::test]

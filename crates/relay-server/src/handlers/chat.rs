@@ -15,7 +15,7 @@ use relay_protocol::AnthropicMsgReq;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::client_ip_from;
+use super::{client_ip_from, fallback};
 use crate::state::AppState;
 
 
@@ -106,8 +106,17 @@ where
     let started = std::time::Instant::now();
     let mut metrics = RequestMetrics { route: None, usage: UsageObservation::default(),
         timing: RequestTiming::default(), outcome: RequestOutcome::Failed };
-    let result = match st.router.call_chat_with_pool(&model, req, &pool).await {
-        Ok(reply) => {
+    let mut resolved = model.id.clone();
+    let initial = st.router.call_chat_with_pool(&model, req, &pool).await;
+    let attempt = match initial {
+        Err(error) if fallback::retryable(&error) => {
+            retry_free_chat(st, client, req, (&model, error)).await
+        }
+        other => other.map(|reply| (reply, model.id.clone())),
+    };
+    let result = match attempt {
+        Ok((reply, selected)) => {
+            resolved = selected;
             let usage = reply.usage;
             metrics = reply.metrics.clone();
             finalize(reply).await.map(|output| (output, usage))
@@ -117,16 +126,39 @@ where
     match result {
         Ok((output, usage)) => {
             let actual = policy.apply_discount(rate.calculate_credits(usage));
-            st.ledger.settle_hold_with_metrics(&hold, (&model.id, usage, actual), Some(metrics)).await?;
+            st.ledger.settle_hold_with_metrics(&hold, (&resolved, usage, actual), Some(metrics)).await?;
             Ok(output)
         }
         Err(e) => {
             metrics.outcome = RequestOutcome::Failed;
             metrics.timing.latency_ms = Some(started.elapsed().as_millis() as u64);
-            st.ledger.settle_hold_with_metrics(&hold, (&model.id, TokenUsage::default(), 0), Some(metrics)).await?;
+            st.ledger.settle_hold_with_metrics(&hold, (&resolved, TokenUsage::default(), 0), Some(metrics)).await?;
             Err(e)
         }
     }
+}
+
+async fn retry_free_chat(
+    st: &AppState,
+    client: (&ClientIp, &HeaderMap),
+    req: &ChatReq,
+    original: (&relay_core::ModelConfig, RelayError),
+) -> Result<(UpstreamReply, String), RelayError> {
+    let (model, mut error) = original;
+    for candidate in fallback::candidates(st, client, req, model).await? {
+        let pool = st.ledger.find_live_channels_with_owner(&candidate.id, &candidate.channel_id).await?;
+        let mut replacement = req.clone();
+        replacement.model = candidate.id.clone();
+        match st.router.call_chat_with_pool(&candidate, &replacement, &pool).await {
+            Ok(mut reply) => {
+                reply.model = candidate.id.clone();
+                return Ok((reply, candidate.id));
+            }
+            Err(next) if fallback::retryable(&next) => error = next,
+            Err(next) => return Err(next),
+        }
+    }
+    Err(error)
 }
 
 async fn reserve_chat_pipeline(
@@ -184,14 +216,45 @@ async fn reserve_chat_pipeline(
 async fn open_chat_stream_pipeline(st:&AppState,ip:&ClientIp,headers:&HeaderMap,req:&ChatReq)->Result<(reqwest::Response,BillingGuard),RelayError>{
     let (model,mut guard)=reserve_chat_pipeline(st,ip,headers,req).await?;
     let pool = st.ledger.find_live_channels_with_owner(&model.id, &model.channel_id).await.unwrap_or_default();
-    match st.router.open_chat_stream_scoped(&model, (req,guard.replay_principal().as_ref()), &pool).await {
-        Ok(resp) => Ok((resp, guard)),
+    let initial = st.router.open_chat_stream_scoped(&model, (req, guard.replay_principal().as_ref()), &pool).await;
+    let attempt = match initial {
+        Err(error) if fallback::retryable(&error) => {
+            retry_free_stream(st, (ip, headers), req, (&model, error, &guard)).await
+        }
+        other => other.map(|resp| (resp, model.id.clone())),
+    };
+    match attempt {
+        Ok((resp, selected)) => {
+            guard.set_resolved_model(selected);
+            Ok((resp, guard))
+        }
         Err(e) => {
             guard.set_outcome(RequestOutcome::Failed);
             guard.settle().await?;
             Err(e)
         }
     }
+}
+
+// No SSE event has reached the client. Both models have independently zero rates.
+async fn retry_free_stream(
+    st: &AppState,
+    client: (&ClientIp, &HeaderMap),
+    req: &ChatReq,
+    original: (&relay_core::ModelConfig, RelayError, &BillingGuard),
+) -> Result<(reqwest::Response, String), RelayError> {
+    let (model, mut error, guard) = original;
+    for candidate in fallback::candidates(st, client, req, model).await? {
+        let pool = st.ledger.find_live_channels_with_owner(&candidate.id, &candidate.channel_id).await?;
+        let mut replacement = req.clone();
+        replacement.model = candidate.id.clone();
+        match st.router.open_chat_stream_scoped(&candidate, (&replacement, guard.replay_principal().as_ref()), &pool).await {
+            Ok(resp) => return Ok((resp, candidate.id)),
+            Err(next) if fallback::retryable(&next) => error = next,
+            Err(next) => return Err(next),
+        }
+    }
+    Err(error)
 }
 
 pub async fn api_openai_chat(
