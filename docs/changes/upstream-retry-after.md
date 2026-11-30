@@ -1,20 +1,38 @@
-# Upstream throttling backoff
+# Model-scoped cooldown and HTTP 429 Retry-After passthrough
 
-Goal: reduce repeated requests to unavailable upstream channels and expose
-their actual cooldown, without changing authorization, quotas or tool approval.
+Goal: stop single-model upstream HTTP 429 throttling from locking sibling
+models on the same channel, and return standard HTTP 429 with `Retry-After`
+so clients back off cleanly instead of triggering rapid 502 retry storms or
+client-side circuit breakers.
 
-For OpenAI-compatible Chat Completions (streaming and nonstreaming), an
-upstream HTTP 429 now preserves numeric Retry-After delay-seconds, with the
-existing 30/60-second minimum. Invalid or HTTP-date values use the existing
-minimum. Concurrent failures cannot shorten an active cooldown. The typed
-backoff error retains the existing HTTP 502 and upstream_failed contract
-and adds Retry-After to the response. A pinned free channel in cooldown
-reports the remaining wait. Existing opt-in plain-text fallback remains
-unchanged; no complex-request or safety-classifier fallback is introduced.
+Design & Why:
+- Cooldown scope: upstream HTTP 429 now cools down `{channel_id}:{upstream_model}`
+  rather than the entire channel, so sibling models on the same channel (e.g.
+  `free:gemini-3.1-flash-lite` or `free:gemma-4-*` on `gemini-aistudio-free`)
+  remain callable. Channel-wide faults (`401`/`402`/`403`/`5xx`/timeouts) still
+  cool the entire channel and return HTTP 502 (`upstream_failed`).
+- Dynamic `Retry-After`: numeric `Retry-After` delay-seconds from upstream are
+  respected directly (clamped to `1..=600` seconds) without forcing a 30/60s
+  floor; missing or non-numeric values fall back to a shorter 15s default.
+  Active cooldowns are never shortened by concurrent failures.
+- HTTP 429 passthrough: `RelayError::UpstreamBackoff` maps to HTTP `429` with
+  error code `upstream_rate_limited` and a `Retry-After` response header
+  reflecting remaining cooldown seconds, while preserving distinct semantics
+  from local caller `RateLimited` (opt-in free fallback still retries
+  `UpstreamBackoff`, never caller `RateLimited`).
+- Native Claude/Responses routes (`open_claude_native_request`,
+  `open_responses_request`) also participate in model-scoped 429 cooldown.
+- Zero-trust validation, key scopes, billing pre-hold/refund (0 charged), and
+  i18n compatibility with older TOML files are preserved.
 
-Tests cover direct 429, subsequent stream/nonstream calls, retained delay,
-non-shortening cooldown, disabled alternate routing and zero debit.
-This does not replenish provider quota or repair a client-side request
-rejected before it reaches Relay.
+Tests:
+- `relay-engine` unit tests verify non-shortening backoff, sibling-model
+  isolation on shared channels, channel-fault 502 behavior, and `Retry-After`
+  parsing/clamping.
+- `relay-server` HTTP tests verify `429` + `Retry-After` passthrough, local
+  short-circuit during cooldown without re-hitting upstream, sibling model 200
+  on the same channel, opt-in free fallback compatibility, and 0 credits
+  charged.
 
-Rollback: restore the previous backend binary. No data or config migration.
+Rollback: restore the previous backend binary and `config/i18n/*.toml` (or
+revert this commit). No database or gateway config migration is required.

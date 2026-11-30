@@ -694,17 +694,147 @@ mod tests {
             for stream in [first_stream,!first_stream,first_stream] {
                 let request=serde_json::json!({"model":"free:primary","stream":stream,"messages":[{"role":"user","content":"fixture"}]});
                 let resp=client.post(&url).bearer_auth(&key).json(&request).send().await.unwrap();
-                assert_eq!(resp.status(),502);
+                assert_eq!(resp.status(),429);
                 let delay=resp.headers()["retry-after"].to_str().unwrap().parse::<u64>().unwrap();
                 assert!((115..=120).contains(&delay),"{delay}");
                 let body:serde_json::Value=resp.json().await.unwrap();
-                assert_eq!(body["code"],"upstream_failed");
+                assert_eq!(body["code"],"upstream_rate_limited");
             }
             assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst),0);
             assert_eq!(ledger.dashboard_stats().await.unwrap().total_requests,3);
             assert_eq!(ledger.dashboard_stats().await.unwrap().total_credits_charged,0);
             assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,100);
         }
+    }
+
+    #[tokio::test]
+    async fn model_scoped_429_passthrough_does_not_block_sibling_model_on_same_channel() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use serde_json::json;
+        let hits_a = Arc::new(AtomicUsize::new(0));
+        let hits_b = Arc::new(AtomicUsize::new(0));
+        let count_a = hits_a.clone();
+        let count_b = hits_b.clone();
+        let mock = Router::new()
+            .route("/shared/chat/completions", post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let count_a = count_a.clone();
+                let count_b = count_b.clone();
+                async move {
+                    if body["model"] == "upstream-a" {
+                        count_a.fetch_add(1, Ordering::SeqCst);
+                        return (axum::http::StatusCode::TOO_MANY_REQUESTS, [("retry-after", "5")]).into_response();
+                    }
+                    assert_eq!(body["model"], "upstream-b");
+                    count_b.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({
+                        "id": "fixture-b",
+                        "model": "upstream-b",
+                        "choices": [{"message": {"role": "assistant", "content": "sibling ok"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 4}
+                    })).into_response()
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap(); });
+
+        let ledger = RelayLedger::open(":memory:").await.unwrap();
+        ledger.upsert_channel(&relay_core::ChannelUpsertReq {
+            id: "shared-free".into(),
+            provider: "gemini_openai".into(),
+            endpoint: relay_core::ChannelEndpoint {
+                name: "shared-free".into(),
+                base_url: format!("{base}/shared"),
+                api_key: "fixture-only".into(),
+                policy: Default::default(),
+            },
+            routing: relay_core::ChannelRouting {
+                models: vec!["free:model-a".into(), "free:model-b".into()],
+                priority: 100,
+                weight: 100,
+                enabled: true,
+            },
+        }).await.unwrap();
+        let models = vec![
+            ModelConfig {
+                id: "free:model-a".into(),
+                channel_id: "shared-free".into(),
+                upstream_model: "upstream-a".into(),
+                input_per_m: 0,
+                output_per_m: 0,
+                allow_free: true,
+                billing_mode: relay_core::BillingMode::Token,
+                unit_credits: 0,
+            },
+            ModelConfig {
+                id: "free:model-b".into(),
+                channel_id: "shared-free".into(),
+                upstream_model: "upstream-b".into(),
+                input_per_m: 0,
+                output_per_m: 0,
+                allow_free: true,
+                billing_mode: relay_core::BillingMode::Token,
+                unit_credits: 0,
+            },
+        ];
+        ledger.sync_portal_wallet("alice", 100).await.unwrap();
+        let (key, _) = ledger.issue_key("alice", &KeyIssueReq {
+            name: "scoped-cooldown-fixture".into(),
+            quota_limit: 100,
+            rpm_limit: 60,
+            scope: KeyScope {
+                allowed_models: vec!["free:model-a".into(), "free:model-b".into()],
+                ..Default::default()
+            },
+        }).await.unwrap();
+        let cfg = fixture_gateway_config();
+        let state = AppState {
+            runtime: Arc::new(RuntimeBundle {
+                cfg: cfg.clone(),
+                i18n: I18nBundle::default(),
+                admin_key: "fixture-admin".into(),
+                portal_client: reqwest::Client::new(),
+            }),
+            risk: Arc::new(RiskEngine::new(&cfg.risk, &cfg.security)),
+            ledger: ledger.clone(),
+            router: Arc::new(UpstreamRouter::new(ModelsCatalog { channels: vec![], models }).unwrap()),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, build_app(state).into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/v1/chat/completions");
+
+        // 1. First request to free:model-a hits upstream 429 with Retry-After: 5
+        let req_a = json!({"model": "free:model-a", "stream": true, "messages": [{"role": "user", "content": "hi"}]});
+        let resp1 = client.post(&url).bearer_auth(&key).json(&req_a).send().await.unwrap();
+        assert_eq!(resp1.status(), 429);
+        let delay1 = resp1.headers()["retry-after"].to_str().unwrap().parse::<u64>().unwrap();
+        assert!((4..=5).contains(&delay1), "unexpected delay1={delay1}");
+        let body1: serde_json::Value = resp1.json().await.unwrap();
+        assert_eq!(body1["code"], "upstream_rate_limited");
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+
+        // 2. Second request to free:model-a is short-circuited locally without re-hitting upstream
+        let resp2 = client.post(&url).bearer_auth(&key).json(&req_a).send().await.unwrap();
+        assert_eq!(resp2.status(), 429);
+        let delay2 = resp2.headers()["retry-after"].to_str().unwrap().parse::<u64>().unwrap();
+        assert!((1..=5).contains(&delay2), "unexpected delay2={delay2}");
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+
+        // 3. Sibling model free:model-b on the SAME channel still succeeds with 200 OK
+        let req_b = json!({"model": "free:model-b", "messages": [{"role": "user", "content": "hi"}]});
+        let resp3 = client.post(&url).bearer_auth(&key).json(&req_b).send().await.unwrap();
+        assert_eq!(resp3.status(), 200);
+        let body3: serde_json::Value = resp3.json().await.unwrap();
+        assert_eq!(body3["choices"][0]["message"]["content"], "sibling ok");
+        assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+
+        assert_eq!(ledger.dashboard_stats().await.unwrap().total_credits_charged, 0);
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits, 100);
     }
 
     #[tokio::test]
@@ -718,7 +848,8 @@ mod tests {
         let record=ledger.verify_api_key(&key,"free:primary").await.unwrap().record;
         assert!(record.fallback_models.is_empty());
         let resp=client.post(&url).bearer_auth(&key).json(&request).send().await.unwrap();
-        assert_eq!(resp.status(),502);
+        assert_eq!(resp.status(),429);
+        assert!(resp.headers().contains_key("retry-after"));
         assert_eq!(calls.load(Ordering::SeqCst),0);
         let policy=relay_core::KeyFallbackReq{models:vec!["free:backup".into()]};
         assert!(ledger.set_key_fallback("bob",&record.id,&policy).await.is_err());
@@ -754,7 +885,8 @@ mod tests {
         let mut request=json!({"model":"free:primary","stream":true,"messages":[{"role":"user","content":"fixture"}]});
         request["response_format"]=json!({"type":"json_schema","json_schema":{"name":"fixture","schema":{"type":"object"},"strict":true}});
         let resp=client.post(&url).bearer_auth(&key).json(&request).send().await.unwrap();
-        assert_eq!(resp.status(),502);
+        assert_eq!(resp.status(),429);
+        assert!(resp.headers().contains_key("retry-after"));
         assert_eq!(calls.load(Ordering::SeqCst),0);
         request.as_object_mut().unwrap().remove("response_format");
         let resp=client.post(&url).bearer_auth(&key).json(&request).send().await.unwrap();

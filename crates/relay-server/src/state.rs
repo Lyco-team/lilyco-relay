@@ -32,7 +32,15 @@ impl AppState {
             .filter(|s| s.to_ascii_lowercase().starts_with("en"))
             .map(|_| "en")
             .unwrap_or(&self.runtime.cfg.storage.default_lang);
-        let msg = self.runtime.i18n.get(lang, err.code());
+        let msg = {
+            let primary = self.runtime.i18n.get(lang, err.code());
+            if primary == err.code() && matches!(err, RelayError::UpstreamBackoff { .. }) {
+                let fallback = self.runtime.i18n.get(lang, "upstream_failed");
+                if fallback != "upstream_failed" { fallback } else { primary }
+            } else {
+                primary
+            }
+        };
         let status = StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         let mut response = (status, Json(err.to_body(&msg))).into_response();
         if let RelayError::UpstreamBackoff { retry_after_secs, .. } = err

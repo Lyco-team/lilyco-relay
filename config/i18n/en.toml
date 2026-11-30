@@ -6,4 +6,5 @@ insufficient_paid = "Insufficient paid balance: AI API requires real paid credit
 drain_guard = "Anomaly Circuit Breaker: rapid credit drain detected; key temporarily frozen"
 model_not_found = "Model not found or upstream channel disabled"
 upstream_failed = "Upstream unavailable; pre-held credits were automatically refunded (0 charged)"
+upstream_rate_limited = "Upstream model rate limited; retry after Retry-After seconds (pre-held credits refunded, 0 charged)"
 invalid_input = "Zero-trust validation rejected: invalid field type or unknown field"

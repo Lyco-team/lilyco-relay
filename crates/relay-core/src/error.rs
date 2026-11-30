@@ -30,7 +30,7 @@ pub enum RelayError {
     ModelNotFound(String),
     #[error("upstream_failed: {0}")]
     UpstreamFailed(String),
-    #[error("upstream_failed: {detail}")]
+    #[error("upstream_rate_limited: {detail}")]
     UpstreamBackoff { detail: String, retry_after_secs: u64 },
     #[error("config_error: {0}")]
     Config(String),
@@ -49,7 +49,8 @@ impl RelayError {
             Self::InsufficientPaid(_) => "insufficient_paid",
             Self::DrainGuard(_) => "drain_guard",
             Self::ModelNotFound(_) => "model_not_found",
-            Self::UpstreamFailed(_) | Self::UpstreamBackoff { .. } => "upstream_failed",
+            Self::UpstreamFailed(_) => "upstream_failed",
+            Self::UpstreamBackoff { .. } => "upstream_rate_limited",
             Self::Config(_) => "config_error",
             Self::Storage(_) => "storage_error",
         }
@@ -62,8 +63,8 @@ impl RelayError {
             Self::InsufficientPaid(_) => 402,
             Self::Forbidden(_) | Self::IpBlocked(_) | Self::DrainGuard(_) => 403,
             Self::ModelNotFound(_) => 404,
-            Self::RateLimited(_) => 429,
-            Self::UpstreamFailed(_) | Self::UpstreamBackoff { .. } => 502,
+            Self::RateLimited(_) | Self::UpstreamBackoff { .. } => 429,
+            Self::UpstreamFailed(_) => 502,
             Self::Config(_) | Self::Storage(_) => 500,
         }
     }
