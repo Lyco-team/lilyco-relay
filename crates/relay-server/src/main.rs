@@ -188,6 +188,15 @@ mod tests {
         );
         let mock = mock.route("/responses", post(|axum::Json(request): axum::Json<serde_json::Value>| async move {
             assert_eq!(request["model"], "gemini-2.5-flash");
+            if request["input"].to_string().contains("native-schema-fixture") {
+                use serde_json::json;
+                assert_eq!(request["text"]["format"],json!({"type":"json_schema","name":"anthropic_output","strict":true,
+                    "schema":{"type":"object","properties":{"label":{"type":"string"}},"required":["label"],"additionalProperties":false}}));
+                assert_eq!(request["store"],false);
+                return axum::Json(json!({"id":"resp_schema","model":"gemini-2.5-flash","object":"response","status":"completed",
+                    "output":[{"id":"msg_schema","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"{\"label\":\"fixture\"}","annotations":[]}]}],
+                    "usage":{"input_tokens":12,"output_tokens":8}})).into_response();
+            }
             if request["input"].is_array() && request["input"].to_string().contains("claude-reverse-fixture") {
                 use serde_json::json;
                 assert_eq!(request["store"],false);
@@ -290,6 +299,12 @@ mod tests {
             use serde_json::json;
             assert_eq!(headers["x-goog-api-key"],"test-only-upstream");
             assert!(headers.get("authorization").is_none());
+            if req["contents"].to_string().contains("native-schema-fixture") {
+                assert_eq!(req["generationConfig"]["responseMimeType"],"application/json");
+                assert_eq!(req["generationConfig"]["responseJsonSchema"],json!({"type":"object","properties":{"label":{"type":"string"}},"required":["label"],"additionalProperties":false}));
+                assert_eq!(method,"gemini-2.5-flash:generateContent");
+                return axum::Json(json!({"responseId":"gemini_schema","modelVersion":"gemini-2.5-flash","candidates":[{"content":{"role":"model","parts":[{"text":"{\"label\":\"fixture\"}"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"totalTokenCount":20,"candidatesTokenCount":8}})).into_response();
+            }
             assert_eq!(req["generationConfig"]["maxOutputTokens"],512);
             let name=req["tools"][0]["functionDeclarations"][0]["name"].as_str().unwrap();
             assert!(matches!(name,"read_file"|"fixture__read_file"));
@@ -517,6 +532,28 @@ mod tests {
         let stats = ledger.dashboard_stats().await.unwrap();
         assert_eq!(stats.total_requests,3);
         assert_eq!(stats.total_credits_charged,3);
+    }
+
+    #[tokio::test]
+    async fn native_structured_output_reaches_upstream_and_settles_once() {
+        use serde_json::json;
+        for provider in ["gemini_native","openai_responses"] {
+            let (addr,ledger,key)=spawn_test_relay_with_provider(provider,"gemini-2.5-flash").await;
+            let response=reqwest::Client::new().post(format!("http://{addr}/v1/messages"))
+                .header("x-api-key",&key).json(&json!({
+                    "model":"gemini-2.5-flash","max_tokens":128,
+                    "messages":[{"role":"user","content":"native-schema-fixture"}],
+                    "output_config":{"format":{"type":"json_schema","schema":{
+                        "type":"object","properties":{"label":{"type":"string"}},"required":["label"],"additionalProperties":false
+                    }}}
+                })).send().await.unwrap();
+            assert_eq!(response.status(),200,"{provider}");
+            let body:serde_json::Value=response.json().await.unwrap();
+            let text=body["content"][0]["text"].as_str().unwrap();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(text).unwrap(),json!({"label":"fixture"}));
+            assert_eq!(ledger.dashboard_stats().await.unwrap().total_requests,1);
+            assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,99);
+        }
     }
 
     #[tokio::test]
