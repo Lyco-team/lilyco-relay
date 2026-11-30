@@ -310,13 +310,22 @@ impl ChatReq {
         if self.tools.len() > 128 {
             return Err(RelayError::InvalidInput("tools must contain at most 128 items".into()));
         }
+        let mut description_bytes = 0usize;
         for tool in &self.tools {
             validate_tool_name(&tool.function.name)?;
             if !tool.function.parameters.is_object() {
                 return Err(RelayError::InvalidInput("tool parameters must be a JSON Schema object".into()));
             }
-            if tool.function.description.as_ref().is_some_and(|d| d.len() > 8_000) {
-                return Err(RelayError::InvalidInput("tool description exceeds 8000 chars".into()));
+            if let Some(description) = &tool.function.description {
+                // Claude Code and MCP can supply long UTF-8 tool manuals.
+                // Bound both individual and aggregate sizes instead of truncating instructions.
+                if description.len() > 64 * 1024 {
+                    return Err(RelayError::InvalidInput("tool description exceeds 64 KiB".into()));
+                }
+                description_bytes = description_bytes.saturating_add(description.len());
+                if description_bytes > 512 * 1024 {
+                    return Err(RelayError::InvalidInput("total tool descriptions exceed 512 KiB".into()));
+                }
             }
         }
         if let Some(ChatToolChoice::Function(choice)) = &self.tool_choice {
@@ -860,6 +869,24 @@ mod tests {
             ..ChatReq::default()
         };
         assert!(bad_role.validate().is_err());
+    }
+
+    #[test]
+    fn claude_code_long_tool_descriptions_are_bounded() {
+        let mut req: ChatReq = serde_json::from_value(serde_json::json!({
+            "model":"m","messages":[{"role":"user","content":"hi"}],
+            "tools":[{"type":"function","function":{"name":"Read","description":"a".repeat(16_000),"parameters":{"type":"object"}}}]
+        })).unwrap();
+        assert!(req.validate().is_ok());
+        req.tools[0].function.description = Some("a".repeat(64 * 1024));
+        assert!(req.validate().is_ok());
+        req.tools[0].function.description = Some("a".repeat(64 * 1024 + 1));
+        assert!(req.validate().is_err());
+        req.tools[0].function.description = Some("a".repeat(64 * 1024));
+        req.tools = vec![req.tools[0].clone(); 8];
+        assert!(req.validate().is_ok());
+        req.tools.push(req.tools[0].clone());
+        assert!(req.validate().is_err());
     }
 
     #[test]
