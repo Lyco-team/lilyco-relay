@@ -40,7 +40,7 @@
 - Web 按最近个人调用记录聚合模型用量，切换 tokens、请求数、积分，图表最多展示十个模型，明确不是全量历史；保留 CC Switch 数值格式化和许可证。缓存命中率、供应商维度、首字延迟和速度需要后端真实数据，不以缺失字段虚构。
 - YSM: 原 editable 安装指向已删除的 /tmp 目录；按 engine/requirements.txt 固定 commit 重新安装至原 .venv 后，generate.py 示例生成 ZIP 成功（8 个文件）。
 - 历史第二、三阶段验收（2026-11-29）：cargo check、设置 YSM_ENGINE_DIR 的 workspace 测试（当时 36 项）、pnpm build、git diff --check 通过。2026-11-30 的当前完整测试结果见下方验证更新。Web 构建仍有既有大 chunk 警告；全仓 fmt 基线差异未整体格式化。
-- dev SSH 与只读健康检查通过，服务当前健康；未部署。旧部署脚本会覆盖远端 models.toml（dev 当前 469 个模型），后续仅在明确核对并保留线上配置、备份与回滚的前提下部署。未调用付费上游、未 push。
+- 历史记录（2026-11-30 部署前）：dev SSH 与只读健康检查通过；旧部署脚本会覆盖远端 models.toml（dev 当前 469 个模型），后续仅在明确核对并保留线上配置、备份与回滚的前提下部署。未调用付费上游、未 push。
 
 ## Claude Code 2.1.332 tool description compatibility
 
@@ -64,3 +64,18 @@ Actual CC Switch request log returned invalid_input: tool description exceeds 80
 - Upstream parameters are route-aware rather than blindly forwarded: OpenAI o-series/GPT-5+/Grok-4.5+ use allowlisted reasoning_effort; DeepSeek uses low/high/max tiers; OpenRouter uses reasoning.effort (max clamps to xhigh). Gemini, Kimi, Qwen, GLM, Llama, GPT-4 and unknown routes omit the field to avoid unsupported-parameter 400/422 responses.
 - No vendor signature is fabricated. Unsigned reasoning_content from Chat Completions remains rejected for Anthropic SSE; CC Switch's reasoning_bridge opaque carrier is deferred until a full Responses ↔ Anthropic history bridge exists.
 - Added route-level regression tests and preserved the existing Claude two-turn tool billing, Anthropic SSE tool blocks, and OpenAI SSE usage/truncation tests.
+
+
+## 2026-11-30 dev deployment and Claude Code live smoke
+
+- Deployed the fix/claude-code-compat build for commit 4e04d03 to the dev server only. Binary SHA-256: 68c30919a2521ae3ac876626cc3eb2f91b40ae2a23b6d5475bf5e633591d1c89. Previous binary backup: /opt/lilyco-relay/backups/lilyco-relay.pre-4e04d03.20261130-151059.
+- Deployment was binary-only. Remote models.toml SHA-256 remained f42aa2b0d900f19fb68e63f8b89b1171a17f8b1d95413273d912f2adb042cea1; gateway.toml remained bf12edc6ea245d970cc2766a09d0e81311c5a16f035ba5d0a65ea44ecb5791ee. No database or channel credentials were changed.
+- Correct Claude Code API base URL is https://dev.lain42.top/relay; public /v1/* without /relay falls back to the frontend. /relay/v1/models and /relay/api/v1/health are the actual JSON API routes.
+- The server performs non-blocking dynamic model sync at startup. Immediately after restart health can briefly report only the 53 static models; after the background sync completed, it returned to 469. Wait for model sync before treating the count as final.
+- Local Claude Code 2.1.332 normally connects through the user's CC Switch proxy at 127.0.0.1:15721. For a controlled run, set a temporary CLAUDE_CONFIG_DIR; a local Anthropic mock then confirmed POST /v1/messages?beta=true, stream=true, three advertised tools, and the presence of x-api-key and anthropic-version. The CLI successfully consumed the mock Anthropic SSE response.
+- A second local mock forced an Anthropic Read tool_use SSE block. Claude Code executed Read in an isolated temporary working directory, then sent a second Messages request containing one tool_result and consumed the final response. This verifies the actual CLI tool loop against an Anthropic mock; Relay-side tool mapping and billing remain covered by the Rust HTTP tests.
+- With CLI --effort high, the captured Anthropic request contained thinking.type=adaptive and output_config.effort=high (no top-level reasoning_effort). The Relay adapter's explicit output_config.effort precedence therefore matches the real client's request shape. The model-unrecognized warning is expected for a custom gateway model ID; the request was still sent to the mock.
+
+- A direct dev request with an invalid API key returned HTTP 401, confirming that the dev route enforces Relay authentication. No authenticated model request was made to dev and no paid upstream was called.
+- Added scripts/claude-code-dev-smoke.sh. It isolates Claude Code configuration, verifies that the selected model is advertised with allow_free=true and zero input/output rates, then runs one real CLI request. To complete the authenticated dev test, create a temporary API key restricted to free:gemma-4-31b with a small quota and short expiry, set ANTHROPIC_API_KEY in the local shell, and run ./scripts/claude-code-dev-smoke.sh. Do not paste the key into chat; revoke it after the test.
+- Production was not deployed. No push, top-up, real paid usage, user-key change, or modification to the untracked deploy/moss/ directory occurred.
