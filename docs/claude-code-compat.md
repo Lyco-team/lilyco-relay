@@ -100,3 +100,19 @@ Actual CC Switch schema forwarding, streaming structured output, and live Goal
 completion remain unverified. Upstream providers may reject unsupported schemas;
 no claim is made that every provider enforces them. No production deployment.
 Rollback: revert this change on the development branch.
+
+## Integrated dev verification (2026-11-30)
+
+- Integrated remote main CI fixes, Claude compatibility and the CC Switch full-port
+  branch on local dev. Resolved overlapping stream construction by retaining
+  typed chat_payload (including reasoning/response format) and scoped Gemini
+  signature replay. Preserved both sets of regression tests.
+- Added Anthropic SSE structured-output regression: the mock upstream asserts
+  exact JSON Schema forwarding; split text chunks reassemble to valid JSON,
+  message_stop is emitted once, and the test ledger settles once.
+- Workspace check and tests: 780 passed, 1 ignored. The free-alias payment-error
+  regression is explicitly included. Web build and clippy exit successfully
+  (warnings remain); git diff --check passes.
+- Live CC Switch Goal evaluator, actual provider schema enforcement, and native
+  Gemini/Responses structured-output support remain unverified or unsupported.
+  Local integration only: no production changes, no live billing, no push.

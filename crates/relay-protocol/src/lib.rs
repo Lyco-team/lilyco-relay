@@ -16,3 +16,17 @@ pub use cc_switch_late_arguments::ResponseToolRepair;
 
 mod cc_switch_vendor;
 pub use cc_switch_vendor::{CodexChatBridge, CodexChatStream};
+
+pub use cc_switch_vendor::{CodexAnthropicBridge, CodexAnthropicStream};
+
+pub use cc_switch_vendor::{ClaudeResponsesBridge, ClaudeResponsesStream};
+
+pub use cc_switch_vendor::ClaudeGeminiBridge;
+
+pub use cc_switch_vendor::{
+    GeminiSignatureStore, ReplayPrincipal, ReplayRoute, ReplayScope, SignatureLimits,
+};
+
+pub use cc_switch_vendor::GeminiChatShape;
+
+pub use cc_switch_vendor::{GeminiChatRepair, GeminiChatReplay};

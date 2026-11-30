@@ -35,20 +35,25 @@ mod codex_responses_sse;
 mod inline_think;
 mod json_canonical;
 mod sse;
+mod streaming_codex_anthropic;
 mod streaming_codex_chat;
+mod thinking_optimizer;
 mod tool_media;
 mod transform;
+mod transform_codex_anthropic;
 mod transform_codex_chat;
+mod transform_responses;
 
 mod error {
     #[derive(Debug)]
     pub enum ProxyError {
         TransformError(String),
+        InvalidRequest(String),
     }
     impl std::fmt::Display for ProxyError {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             match self {
-                Self::TransformError(msg) => f.write_str(msg),
+                Self::TransformError(msg) | Self::InvalidRequest(msg) => f.write_str(msg),
             }
         }
     }
@@ -56,3 +61,31 @@ mod error {
 }
 mod relay_bridge;
 pub use relay_bridge::{CodexChatBridge, CodexChatStream};
+
+mod reasoning_bridge;
+mod streaming_responses;
+
+mod relay_anthropic_bridge;
+pub use relay_anthropic_bridge::{CodexAnthropicBridge, CodexAnthropicStream};
+
+mod relay_claude_responses;
+pub use relay_claude_responses::{ClaudeResponsesBridge, ClaudeResponsesStream};
+
+mod gemini_schema;
+mod gemini_shadow;
+mod streaming_gemini;
+mod transform_gemini;
+
+mod relay_claude_gemini;
+pub use relay_claude_gemini::ClaudeGeminiBridge;
+
+mod relay_signature_store;
+pub use relay_signature_store::{
+    GeminiSignatureStore, ReplayPrincipal, ReplayRoute, ReplayScope, SignatureLimits,
+};
+
+mod relay_chat_shape;
+pub use relay_chat_shape::GeminiChatShape;
+
+mod relay_chat_repair;
+pub use relay_chat_repair::{GeminiChatRepair, GeminiChatReplay};

@@ -38,7 +38,7 @@ pub fn native_v1beta_root(base_url: &str) -> String {
 }
 
 /// Normalize upstream model id for Gemini REST path (`models/{id}`).
-fn clean_model_id(upstream_model: &str) -> String {
+pub(crate) fn clean_model_id(upstream_model: &str) -> String {
     upstream_model
         .trim()
         .trim_start_matches("free:")

@@ -129,12 +129,12 @@ where
     }
 }
 
-async fn open_chat_stream_pipeline(
+async fn reserve_chat_pipeline(
     st: &AppState,
     ip: &ClientIp,
     headers: &HeaderMap,
     req: &ChatReq,
-) -> Result<(reqwest::Response, BillingGuard), RelayError> {
+) -> Result<(relay_core::ModelConfig, BillingGuard), RelayError> {
     st.risk.check_ip(ip)?;
     req.validate()?;
     let raw_key = AppState::extract_bearer(headers).ok_or_else(|| {
@@ -174,12 +174,17 @@ async fn open_chat_stream_pipeline(
     let model_id = model.id.clone();
     // The reservation task owns its guard even if the HTTP handler is cancelled
     // while waiting for a pre-hold or an upstream response.
-    let mut guard = tokio::spawn(async move {
+    let guard = tokio::spawn(async move {
         let hold = ledger.pre_hold_paid(&key_rec, est_hold).await?;
         Ok::<_, RelayError>(BillingGuard::new(ledger, StreamBilling { hold, model_id, rate, policy }, prompt_est))
     }).await.map_err(|_| RelayError::Storage("stream reservation task failed".into()))??;
+    Ok((model,guard))
+}
+
+async fn open_chat_stream_pipeline(st:&AppState,ip:&ClientIp,headers:&HeaderMap,req:&ChatReq)->Result<(reqwest::Response,BillingGuard),RelayError>{
+    let (model,mut guard)=reserve_chat_pipeline(st,ip,headers,req).await?;
     let pool = st.ledger.find_live_channels_with_owner(&model.id, &model.channel_id).await.unwrap_or_default();
-    match st.router.open_chat_stream_with_pool(&model, req, &pool).await {
+    match st.router.open_chat_stream_scoped(&model, (req,guard.replay_principal().as_ref()), &pool).await {
         Ok(resp) => Ok((resp, guard)),
         Err(e) => {
             guard.set_outcome(RequestOutcome::Failed);
@@ -245,7 +250,7 @@ pub async fn api_anthropic_messages(
     State(st): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     mut headers: HeaderMap,
-    Json(req): Json<AnthropicMsgReq>,
+    Json(body): Json<serde_json::Value>,
 ) -> Response {
     // Support native Anthropic `x-api-key` header in addition to `Authorization: Bearer` (for Claude Code).
     if AppState::extract_bearer(&headers).is_none()
@@ -259,10 +264,41 @@ pub async fn api_anthropic_messages(
         Ok(v) => v,
         Err(e) => return st.err_response(&headers, e),
     };
+    let req:AnthropicMsgReq=match serde_json::from_value(body.clone()){
+        Ok(req)=>req,
+        Err(_)=>return st.err_response(&headers,RelayError::InvalidInput("invalid Anthropic request".into())),
+    };
     let chat_req = match req.to_chat_req() {
         Ok(c) => c,
         Err(e) => return st.err_response(&headers, e),
     };
+    // Only explicitly configured Responses-only channels use the new path.
+    // The old chat adapters retain their established behavior.
+    if let Some(model)=st.router.find_model(&chat_req.model) {
+        let pool=match st.ledger.find_live_channels_with_owner(&model.id,&model.channel_id).await{
+            Ok(pool)=>pool,
+            Err(e)=>return st.err_response(&headers,e),
+        };
+        if st.router.claude_native_provider(&model,&pool).is_some(){
+            let (model,mut guard)=match reserve_chat_pipeline(&st,&ip,&headers,&chat_req).await{
+                Ok(value)=>value,
+                Err(e)=>return st.err_response(&headers,e),
+            };
+            return match st.router.open_claude_native_request(&model,&body,&pool).await{
+                Ok(resp) if chat_req.stream && resp.extensions().get::<relay_protocol::ClaudeGeminiBridge>().is_some()=>super::stream::claude_gemini_stream(resp,guard),
+                Ok(resp) if chat_req.stream=>super::stream::claude_responses_stream(resp,guard),
+                Ok(resp)=>match super::stream::claude_native_json(resp,guard).await{
+                    Ok(value)=>Json(value).into_response(),
+                    Err(e)=>st.err_response(&headers,e),
+                },
+                Err(e)=>{
+                    guard.set_outcome(RequestOutcome::Failed);
+                    if let Err(settle)=guard.settle().await{return st.err_response(&headers,settle);}
+                    st.err_response(&headers,e)
+                }
+            };
+        }
+    }
     if chat_req.stream {
         let (upstream, guard) = match open_chat_stream_pipeline(&st, &ip, &headers, &chat_req).await {
             Ok(value) => value,

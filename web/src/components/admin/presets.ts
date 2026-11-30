@@ -1,4 +1,6 @@
 export const PROVIDER_TYPES = [
+  { value: "gemini_native", label: "Gemini 原生 (CC Switch Claude 转换)" },
+  { value: "openai_responses", label: "Responses-only (CC Switch Claude 转换)" },
   { value: "openai_chat", label: "Chat-only (CC Switch Responses 转换)" },
   { value: "openai_compat", label: "OpenAI 兼容 (openai_compat)" },
   { value: "gemini_openai", label: "Google AI Studio / Gemini (gemini_openai)" },
