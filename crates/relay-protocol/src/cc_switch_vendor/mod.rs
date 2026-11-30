@@ -83,3 +83,6 @@ mod relay_signature_store;
 pub use relay_signature_store::{
     GeminiSignatureStore, ReplayPrincipal, ReplayRoute, ReplayScope, SignatureLimits,
 };
+
+mod relay_chat_shape;
+pub use relay_chat_shape::GeminiChatShape;

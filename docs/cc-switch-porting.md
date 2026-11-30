@@ -117,3 +117,10 @@ MIT 许可与版权：third_party/cc-switch/LICENSE。参考源码位于 ~/code/
 - Tests cover tenant/key/session/channel/model/endpoint/credential-revision boundaries, conflicting signatures, altered arguments, capacity/expiry and an end-to-end converter JSON signature fixture. Not yet enabled on HTTP routes: authenticated scope propagation, credential rotation epoch, conversation ownership, configuration limits, full transcript integrity, stream capture, multi-instance policy and real Gemini 3+ acceptance remain pending. Only tool signatures supported in this internal API, not text/thought signatures or Anthropic encrypted thinking history. No real vendor signature in test fixtures. No dependency or Web changes, no deploy.
 
 - Verification: 721 protocol tests and 757 default workspace tests passed, 1 optional CLI test ignored.
+
+## Gemini Chat SSE empty completion diagnostics
+
+- Live Claude Code via CC Switch emitted message_start, message_delta(end_turn), message_stop, with zero content blocks and zero tool calls, twice. The public client falsely reported success. The raw upstream shape was not yet known.
+- Added GeminiChatShape to the gemini_openai Chat stream path, sharing CC Switch chat_content_segments. Only counters and an allowlisted finish reason are retained/logged; no prompts, arguments, raw payload, or credentials. Logs identify empty normal stop, absent delta, missing tool indices, non-string arguments, duplicate reasoning aliases and visible text/thinking/tool/refusal counts. Do not infer the vendor root cause before observing the live shape.
+- Suppress an empty normal-stop terminal frame and the successful DONE marker. Still consume trailing raw usage and settle once, with failed outcome and sanitized error. Explicit filter/length results are not treated as empty normal stops. No retries or synthetic text; other providers unchanged. Tests include shape-only diagnostics and HTTP error/usage/wallet regression. This does not yet repair missing tool calls.
+- Verification: 724 protocol tests, 762 default workspace tests passed; one optional Codex CLI smoke test ignored. No Web or dependency change.

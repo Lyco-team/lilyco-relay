@@ -597,6 +597,9 @@ fn openai_event(mut value: Value, expose_usage: bool) -> Option<Event> {
 
 pub(super) fn stream_response(upstream: reqwest::Response, mut guard: BillingGuard, mode: StreamMode) -> Response {
     guard.set_route(&upstream);
+    let mut shape = guard.observation.metrics.route.as_ref()
+        .filter(|route| route.provider == "gemini_openai")
+        .map(|_| relay_protocol::GeminiChatShape::default());
     let stream = async_stream::stream! {
         let mut es = upstream.bytes_stream().eventsource();
         let mut translator = AnthropicStream::default();
@@ -618,6 +621,15 @@ pub(super) fn stream_response(upstream: reqwest::Response, mut guard: BillingGua
             let Ok(value) = serde_json::from_str::<Value>(&ev.data) else { break; };
             if value.get("error").is_some() { break; }
             guard.observe(&value);
+            if let Some(shape) = shape.as_mut() {
+                shape.observe(&value);
+                if shape.empty_normal_stop() {
+                    // Do not emit a successful stop to CC Switch for an empty
+                    // response. Still consume the trailing raw usage snapshot.
+                    failure = "Gemini stream returned no text or tool calls";
+                    continue;
+                }
+            }
             match &mode {
                 StreamMode::OpenAi { expose_usage } => {
                     if let Some(event) = openai_event(value, *expose_usage) {
@@ -631,6 +643,15 @@ pub(super) fn stream_response(upstream: reqwest::Response, mut guard: BillingGua
                         break;
                     }
                 },
+            }
+        }
+        if let Some(shape) = shape.as_ref() {
+            if shape.empty_normal_stop() {
+                saw_done = false;
+                failure = "Gemini stream returned no text or tool calls";
+            }
+            if shape.needs_diagnostic() {
+                eprintln!("relay Gemini chat SSE shape: {shape:?}; done={saw_done}");
             }
         }
         let usage = guard.usage.usage();

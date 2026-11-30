@@ -57,6 +57,15 @@ mod tests {
                     let body=frames.iter().map(|v|format!("data: {v}\n\n")).collect::<String>()+"data: [DONE]\n\n";
                     return ([("content-type","text/event-stream")],body).into_response();
                 }
+                if request["stream"]==true && request["messages"][0]["content"]=="gemini-empty-fixture" {
+                    let frames=[
+                        serde_json::json!({"id":"fixture","model":"gemini-2.5-flash","choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}),
+                        serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                        serde_json::json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":8}}),
+                    ];
+                    let body=frames.iter().map(|v|format!("data: {v}\n\n")).collect::<String>()+"data: [DONE]\n\n";
+                    return ([("content-type","text/event-stream")],body).into_response();
+                }
                 if request["stream"] == true {
                     assert_eq!(request["reasoning_effort"], "high");
                     assert_eq!(request["stream_options"]["include_usage"], true);
@@ -445,6 +454,24 @@ mod tests {
         let stats = ledger.dashboard_stats().await.unwrap();
         assert_eq!(stats.total_requests,3);
         assert_eq!(stats.total_credits_charged,3);
+    }
+
+    #[tokio::test]
+    async fn gemini_empty_chat_stop_is_not_a_successful_completion() {
+        let (addr,ledger,key)=spawn_test_relay_with_provider("gemini_openai","gemini-2.5-flash").await;
+        let response=reqwest::Client::new().post(format!("http://{addr}/v1/chat/completions"))
+            .bearer_auth(&key).json(&serde_json::json!({"model":"gemini-2.5-flash","stream":true,
+                "messages":[{"role":"user","content":"gemini-empty-fixture"}]})).send().await.unwrap();
+        assert_eq!(response.status(),200);
+        let body=response.text().await.unwrap();
+        assert!(body.contains("Gemini stream returned no text or tool calls"),"{body}");
+        assert!(!body.contains("[DONE]"),"{body}");
+        assert!(!body.contains("\"finish_reason\":\"stop\""),"{body}");
+        let stats=ledger.usage_analytics(Some("alice"),30).await.unwrap();
+        assert_eq!(stats["summary"]["failed"],1);
+        assert_eq!(stats["summary"]["input"],12);
+        assert_eq!(stats["summary"]["output"],8);
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,99);
     }
 
     #[tokio::test]

@@ -26,3 +26,5 @@ pub use cc_switch_vendor::ClaudeGeminiBridge;
 pub use cc_switch_vendor::{
     GeminiSignatureStore, ReplayPrincipal, ReplayRoute, ReplayScope, SignatureLimits,
 };
+
+pub use cc_switch_vendor::GeminiChatShape;
