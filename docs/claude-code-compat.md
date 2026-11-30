@@ -41,3 +41,7 @@
 - YSM: 原 editable 安装指向已删除的 /tmp 目录；按 engine/requirements.txt 固定 commit 重新安装至原 .venv 后，generate.py 示例生成 ZIP 成功（8 个文件）。
 - 本机 cargo check --workspace --locked、设置 YSM_ENGINE_DIR 后的 cargo test --workspace --locked --no-fail-fast（36 项全通过）、pnpm build、git diff --check 均通过。Web 构建仍有既有大 chunk 警告；全仓 fmt 基线差异未整体格式化。
 - dev SSH 与只读健康检查通过，服务当前健康；未部署。旧部署脚本会覆盖远端 models.toml（dev 当前 469 个模型），后续仅在明确核对并保留线上配置、备份与回滚的前提下部署。未调用付费上游、未 push。
+
+## Claude Code 2.1.332 tool description compatibility
+
+Actual CC Switch request log returned invalid_input: tool description exceeds 8000 chars. Raise the per-tool UTF-8 byte budget to 64 KiB and bound aggregate descriptions to 512 KiB. No tool description truncation, no relaxation of unknown-field rejection or authentication. Regression covers accepted long descriptions and both hard limits.
