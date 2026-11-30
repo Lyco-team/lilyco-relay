@@ -84,6 +84,9 @@ pub struct UpstreamRouter {
     gemini_signatures: Arc<GeminiSignatureStore>,
 }
 
+const DEFAULT_RATE_LIMIT_COOLDOWN_SECS: u64 = 15;
+const MAX_RATE_LIMIT_COOLDOWN_SECS: u64 = 600;
+
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -453,8 +456,12 @@ impl UpstreamRouter {
         "该上游未开放余额接口（已测通）".to_string()
     }
 
-    fn cooldown_remaining(&self, channel_id: &str) -> u64 {
-        self.state.cooldowns.get(channel_id)
+    fn model_cooldown_key(channel_id: &str, upstream_model: &str) -> String {
+        format!("{channel_id}:{upstream_model}")
+    }
+
+    fn cooldown_remaining(&self, key: &str) -> u64 {
+        self.state.cooldowns.get(key)
             .map_or(0, |until| until.saturating_sub(now_unix()))
     }
 
@@ -462,32 +469,58 @@ impl UpstreamRouter {
         self.cooldown_remaining(channel_id) > 0
     }
 
-    fn trip_cooldown(&self, channel_id: &str, secs: u64) {
+    fn model_cooldown_remaining(&self, channel_id: &str, upstream_model: &str) -> u64 {
+        let model_key = Self::model_cooldown_key(channel_id, upstream_model);
+        self.cooldown_remaining(channel_id)
+            .max(self.cooldown_remaining(&model_key))
+    }
+
+    fn is_model_cooled(&self, channel_id: &str, upstream_model: &str) -> bool {
+        self.model_cooldown_remaining(channel_id, upstream_model) > 0
+    }
+
+    fn trip_cooldown(&self, key: &str, secs: u64) {
         let until = now_unix().saturating_add(secs);
-        let mut entry = self.state.cooldowns.entry(channel_id.to_string()).or_insert(until);
+        let mut entry = self.state.cooldowns.entry(key.to_string()).or_insert(until);
         *entry = (*entry).max(until);
     }
 
-    fn cooling_error(&self, channel_id: &str) -> RelayError {
-        let remaining = self.cooldown_remaining(channel_id);
-        let detail = format!("channel {channel_id} cooling down");
-        if remaining == 0 {
-            return RelayError::UpstreamFailed(detail);
-        }
-        RelayError::UpstreamBackoff { detail, retry_after_secs: remaining }
+    fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap, fallback_secs: u64) -> u64 {
+        // Parse RFC Retry-After delay-seconds; respect shorter upstream values
+        // while clamping bounds to avoid tight loops or indefinite lockouts.
+        headers
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(fallback_secs)
+            .clamp(1, MAX_RATE_LIMIT_COOLDOWN_SECS)
     }
 
-    fn rate_limit_error(&self, channel_id: &str, headers: &reqwest::header::HeaderMap, minimum: u64) -> RelayError {
-        // RFC Retry-After delay-seconds; invalid or date-form values retain
-        // the existing conservative minimum. Never shorten an active cooldown.
-        let delay = headers.get(reqwest::header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(minimum).max(minimum);
-        self.trip_cooldown(channel_id, delay);
+    fn model_cooling_error(&self, channel_id: &str, upstream_model: &str) -> RelayError {
+        let model_key = Self::model_cooldown_key(channel_id, upstream_model);
+        let model_remaining = self.cooldown_remaining(&model_key);
+        if model_remaining > 0 {
+            return RelayError::UpstreamBackoff {
+                detail: format!("channel {channel_id} model {upstream_model} cooling down"),
+                retry_after_secs: model_remaining,
+            };
+        }
+        RelayError::UpstreamFailed(format!("channel {channel_id} cooling down"))
+    }
+
+    fn rate_limit_error(
+        &self,
+        scope: (&str, &str),
+        headers: &reqwest::header::HeaderMap,
+        fallback_secs: u64,
+    ) -> RelayError {
+        let (channel_id, upstream_model) = scope;
+        let key = Self::model_cooldown_key(channel_id, upstream_model);
+        let delay = Self::parse_retry_after_secs(headers, fallback_secs);
+        self.trip_cooldown(&key, delay);
         RelayError::UpstreamBackoff {
-            detail: format!("upstream {channel_id} returned HTTP 429"),
-            retry_after_secs: self.cooldown_remaining(channel_id).max(1),
+            detail: format!("upstream {channel_id} model {upstream_model} returned HTTP 429"),
+            retry_after_secs: self.cooldown_remaining(&key).max(1),
         }
     }
 
@@ -499,14 +532,12 @@ impl UpstreamRouter {
         pool: &[LiveChannel],
     ) -> Result<UpstreamReply, RelayError> {
         let mut last_err: Option<RelayError> = None;
+        let mut cooled_err: Option<RelayError> = None;
         let pinned = model.id.starts_with("free:");
         let mut owner_present = false;
         for lc in pool {
             if pinned && lc.id != model.channel_id { continue; }
             owner_present |= lc.id == model.channel_id;
-            if self.is_cooled(&lc.id) || !self.try_consume_channel_quota(lc) {
-                continue;
-            }
             let effective = apply_channel_mapping(lc, model);
             let ch = ChannelConfig {
                 id: lc.id.clone(),
@@ -516,23 +547,27 @@ impl UpstreamRouter {
                 weight: 100,
                 enabled: true,
             };
+            let upstream_model = Self::resolve_upstream_model(&ch, &effective);
+            if self.is_model_cooled(&lc.id, &upstream_model) {
+                cooled_err.get_or_insert_with(|| self.model_cooling_error(&lc.id, &upstream_model));
+                continue;
+            }
+            if !self.try_consume_channel_quota(lc) {
+                continue;
+            }
             match self.send_openai_compat(&ch, &effective, req, lc.api_key.expose_secret()).await {
                 Ok(reply) => return Ok(reply),
                 Err(e) => last_err = Some(e),
             }
         }
         if pinned && owner_present {
-            return Err(last_err.unwrap_or_else(|| {
-                if self.is_cooled(&model.channel_id) {
-                    self.cooling_error(&model.channel_id)
-                } else {
-                    RelayError::UpstreamFailed("free model channel cooling down or quota unavailable".into())
-                }
+            return Err(last_err.or(cooled_err).unwrap_or_else(|| {
+                RelayError::UpstreamFailed("free model channel cooling down or quota unavailable".into())
             }));
         }
         match self.call_chat(model, req).await {
             Ok(r) => Ok(r),
-            Err(e) => Err(last_err.unwrap_or(e)),
+            Err(e) => Err(last_err.or(cooled_err).unwrap_or(e)),
         }
     }
 
@@ -555,14 +590,12 @@ impl UpstreamRouter {
     ) -> Result<reqwest::Response, RelayError> {
         let (req, principal) = request;
         let mut last_err: Option<RelayError> = None;
+        let mut cooled_err: Option<RelayError> = None;
         let pinned = model.id.starts_with("free:");
         let mut owner_present = false;
         for lc in pool {
             if pinned && lc.id != model.channel_id { continue; }
             owner_present |= lc.id == model.channel_id;
-            if self.is_cooled(&lc.id) || !self.try_consume_channel_quota(lc) {
-                continue;
-            }
             let effective = apply_channel_mapping(lc, model);
             let ch = ChannelConfig {
                 id: lc.id.clone(),
@@ -572,28 +605,36 @@ impl UpstreamRouter {
                 weight: 100,
                 enabled: true,
             };
+            let upstream_model = Self::resolve_upstream_model(&ch, &effective);
+            if self.is_model_cooled(&lc.id, &upstream_model) {
+                cooled_err.get_or_insert_with(|| self.model_cooling_error(&lc.id, &upstream_model));
+                continue;
+            }
+            if !self.try_consume_channel_quota(lc) {
+                continue;
+            }
             match self.open_openai_stream(&ch, &effective, req, (lc.api_key.expose_secret(), principal)).await {
                 Ok(resp) => return Ok(resp),
                 Err(e) => last_err = Some(e),
             }
         }
         if pinned && owner_present {
-            return Err(last_err.unwrap_or_else(|| {
-                if self.is_cooled(&model.channel_id) {
-                    self.cooling_error(&model.channel_id)
-                } else {
-                    RelayError::UpstreamFailed("free model channel cooling down or quota unavailable".into())
-                }
+            return Err(last_err.or(cooled_err).unwrap_or_else(|| {
+                RelayError::UpstreamFailed("free model channel cooling down or quota unavailable".into())
             }));
         }
-        if let Some(ch) = self.catalog.find_channel(&model.channel_id)
-            && !self.is_cooled(&ch.id)
-            && let Ok(api_key) = std::env::var(&ch.api_key_env)
-            && !api_key.trim().is_empty()
-        {
-            return self.open_openai_stream(ch, model, req, (&api_key, principal)).await;
+        if let Some(ch) = self.catalog.find_channel(&model.channel_id) {
+            let upstream_model = Self::resolve_upstream_model(ch, model);
+            if self.is_model_cooled(&ch.id, &upstream_model) {
+                return Err(last_err.or(cooled_err).unwrap_or_else(|| self.model_cooling_error(&ch.id, &upstream_model)));
+            }
+            if let Ok(api_key) = std::env::var(&ch.api_key_env)
+                && !api_key.trim().is_empty()
+            {
+                return self.open_openai_stream(ch, model, req, (&api_key, principal)).await;
+            }
         }
-        Err(last_err.unwrap_or_else(|| RelayError::UpstreamFailed("no live upstream channel".into())))
+        Err(last_err.or(cooled_err).unwrap_or_else(|| RelayError::UpstreamFailed("no live upstream channel".into())))
     }
 
     async fn open_openai_stream(
@@ -625,7 +666,12 @@ impl UpstreamRouter {
         let status = resp.status();
         if !status.is_success() {
             if status.as_u16() == 429 {
-                return Err(self.rate_limit_error(&ch.id, resp.headers(), 30));
+                let upstream_model = Self::resolve_upstream_model(ch, model);
+                return Err(self.rate_limit_error(
+                    (&ch.id, &upstream_model),
+                    resp.headers(),
+                    DEFAULT_RATE_LIMIT_COOLDOWN_SECS,
+                ));
             }
             if matches!(status.as_u16(), 401 | 402 | 403) || status.is_server_error() {
                 self.trip_cooldown(&ch.id, 30);
@@ -666,8 +712,9 @@ impl UpstreamRouter {
             .catalog
             .find_channel(&model.channel_id)
             .ok_or_else(|| RelayError::ModelNotFound(format!("channel {} disabled", model.channel_id)))?;
-        if self.is_cooled(&ch.id) {
-            return Err(RelayError::UpstreamFailed(format!("channel {} cooling down", ch.id)));
+        let upstream_model = Self::resolve_upstream_model(ch, model);
+        if self.is_model_cooled(&ch.id, &upstream_model) {
+            return Err(self.model_cooling_error(&ch.id, &upstream_model));
         }
         let api_key = std::env::var(&ch.api_key_env)
             .ok()
@@ -703,7 +750,12 @@ impl UpstreamRouter {
         })?;
         let status = resp.status();
         if status.as_u16() == 429 {
-            return Err(self.rate_limit_error(&ch.id, resp.headers(), 60));
+            let upstream_model = Self::resolve_upstream_model(ch, model);
+            return Err(self.rate_limit_error(
+                (&ch.id, &upstream_model),
+                resp.headers(),
+                DEFAULT_RATE_LIMIT_COOLDOWN_SECS,
+            ));
         }
         if matches!(status.as_u16(), 401 | 402 | 403) || status.is_server_error() {
             self.trip_cooldown(&ch.id, 60);
@@ -911,37 +963,45 @@ impl UpstreamRouter {
         if pool.is_empty(){
             let ch=self.catalog.find_channel(&model.channel_id)
                 .ok_or_else(||RelayError::ModelNotFound("Responses channel not configured".into()))?;
-            if self.is_cooled(&ch.id)||!ch.enabled{return Err(RelayError::UpstreamFailed("Responses channel unavailable".into()));}
+            let upstream_model=Self::resolve_upstream_model(ch,model);
+            if !ch.enabled{return Err(RelayError::UpstreamFailed("Responses channel unavailable".into()));}
+            if self.is_model_cooled(&ch.id,&upstream_model){return Err(self.model_cooling_error(&ch.id,&upstream_model));}
             let key=std::env::var(&ch.api_key_env).ok().filter(|s|!s.trim().is_empty())
                 .ok_or_else(||RelayError::UpstreamFailed("Responses channel credential unavailable".into()))?;
-            let mut response=self.send_claude_native((&ch.base_url,&key,&ch.provider),body,&Self::resolve_upstream_model(ch,model)).await?;
+            let mut response=self.send_claude_native((&ch.base_url,&key,&ch.provider),body,(&ch.id,&upstream_model)).await?;
             response.extensions_mut().insert(RouteIdentity{provider:ch.provider.clone(),channel_id:ch.id.clone()});
             return Ok(response);
         }
+        let mut cooled_err=None;
         for ch in pool{
-            if self.is_cooled(&ch.id){continue;}
             let effective=apply_channel_mapping(ch,model);
+            if self.is_model_cooled(&ch.id,&effective.upstream_model){
+                cooled_err.get_or_insert_with(||self.model_cooling_error(&ch.id,&effective.upstream_model));
+                continue;
+            }
             if !self.try_consume_channel_quota(ch){continue;}
-            let mut response=self.send_claude_native((&ch.base_url,ch.api_key.expose_secret(),&ch.provider),body,&effective.upstream_model).await?;
+            let mut response=self.send_claude_native((&ch.base_url,ch.api_key.expose_secret(),&ch.provider),body,(&ch.id,&effective.upstream_model)).await?;
             response.extensions_mut().insert(RouteIdentity{provider:ch.provider.clone(),channel_id:ch.id.clone()});
             return Ok(response);
         }
-        Err(RelayError::UpstreamFailed("no live Claude Responses channel".into()))
+        Err(cooled_err.unwrap_or_else(||RelayError::UpstreamFailed("no live Claude Responses channel".into())))
     }
 
 
-    async fn send_claude_native(&self,route:(&str,&str,&str),body:&serde_json::Value,model:&str)->Result<reqwest::Response,RelayError>{
+    async fn send_claude_native(&self,route:(&str,&str,&str),body:&serde_json::Value,target:(&str,&str))->Result<reqwest::Response,RelayError>{
         let (base,key,provider)=route;
+        let (channel_id,model)=target;
         if provider=="openai_responses"{
             let payload=relay_protocol::ClaudeResponsesBridge::prepare(body,model)?;
-            return self.send_responses_request(route,&payload).await;
+            return self.send_responses_request(route,channel_id,&payload).await;
         }
-        self.send_claude_gemini((base,key),body,model).await
+        self.send_claude_gemini((base,key),body,(channel_id,model)).await
     }
 
-    async fn send_claude_gemini(&self,endpoint:(&str,&str),body:&serde_json::Value,model:&str)->Result<reqwest::Response,RelayError>{
+    async fn send_claude_gemini(&self,endpoint:(&str,&str),body:&serde_json::Value,target:(&str,&str))->Result<reqwest::Response,RelayError>{
         let (base,key)=endpoint;
-        let model=crate::gemini_adapter::clean_model_id(model);
+        let (channel_id,raw_model)=target;
+        let model=crate::gemini_adapter::clean_model_id(raw_model);
         if model.is_empty()||!model.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')){
             return Err(RelayError::InvalidInput("invalid Gemini model path".into()));
         }
@@ -951,6 +1011,9 @@ impl UpstreamRouter {
         let method=if streaming{"streamGenerateContent?alt=sse"}else{"generateContent"};
         let mut response=self.client.post(format!("{root}/models/{model}:{method}")).header("x-goog-api-key",key).json(&payload).send().await
             .map_err(|_|RelayError::UpstreamFailed("Gemini upstream connection failed".into()))?;
+        if response.status().as_u16()==429{
+            return Err(self.rate_limit_error((channel_id,raw_model),response.headers(),DEFAULT_RATE_LIMIT_COOLDOWN_SECS));
+        }
         if !response.status().is_success(){return Err(RelayError::UpstreamFailed(format!("Gemini upstream HTTP {}",response.status().as_u16())));}
         if streaming&&!response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v|v.to_str().ok()).is_some_and(|v|v.starts_with("text/event-stream")){
             return Err(RelayError::UpstreamFailed("Gemini upstream did not return SSE".into()));
@@ -969,32 +1032,42 @@ impl UpstreamRouter {
         if pool.is_empty() {
             let ch = self.catalog.find_channel(&model.channel_id)
                 .ok_or_else(|| RelayError::ModelNotFound("Responses channel not configured".into()))?;
-            if self.is_cooled(&ch.id) || !ch.enabled {
+            let upstream_model = Self::resolve_upstream_model(ch, model);
+            if !ch.enabled {
                 return Err(RelayError::UpstreamFailed("Responses channel unavailable".into()));
+            }
+            if self.is_model_cooled(&ch.id, &upstream_model) {
+                return Err(self.model_cooling_error(&ch.id, &upstream_model));
             }
             let key = std::env::var(&ch.api_key_env).ok().filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| RelayError::UpstreamFailed("Responses channel credential unavailable".into()))?;
             let mut payload = body.clone();
-            payload["model"] = serde_json::json!(Self::resolve_upstream_model(ch,model));
-            let mut response = self.send_responses_request((&ch.base_url,&key,&ch.provider),&payload).await?;
+            payload["model"] = serde_json::json!(upstream_model);
+            let mut response = self.send_responses_request((&ch.base_url,&key,&ch.provider),&ch.id,&payload).await?;
             response.extensions_mut().insert(RouteIdentity { provider: ch.provider.clone(), channel_id: ch.id.clone() });
             return Ok(response);
         }
+        let mut cooled_err = None;
         for ch in pool {
-            if self.is_cooled(&ch.id) || !self.try_consume_channel_quota(ch) { continue; }
             let effective = apply_channel_mapping(ch, model);
+            if self.is_model_cooled(&ch.id, &effective.upstream_model) {
+                cooled_err.get_or_insert_with(|| self.model_cooling_error(&ch.id, &effective.upstream_model));
+                continue;
+            }
+            if !self.try_consume_channel_quota(ch) { continue; }
             let mut payload = body.clone();
             payload["model"] = serde_json::json!(effective.upstream_model);
-            let mut response = self.send_responses_request((&ch.base_url,ch.api_key.expose_secret(),&ch.provider),&payload).await?;
+            let mut response = self.send_responses_request((&ch.base_url,ch.api_key.expose_secret(),&ch.provider),&ch.id,&payload).await?;
             response.extensions_mut().insert(RouteIdentity { provider: ch.provider.clone(), channel_id: ch.id.clone() });
             return Ok(response);
         }
-        Err(RelayError::UpstreamFailed("no live Responses channel".into()))
+        Err(cooled_err.unwrap_or_else(|| RelayError::UpstreamFailed("no live Responses channel".into())))
     }
 
     async fn send_responses_request(
         &self,
         route: (&str, &str, &str),
+        channel_id: &str,
         payload: &serde_json::Value,
     ) -> Result<reqwest::Response, RelayError> {
         let (base_url,key,provider)=route;
@@ -1004,9 +1077,9 @@ impl UpstreamRouter {
             .ok_or_else(||RelayError::InvalidInput("missing upstream model".into()))?;
         if provider=="gemini_native"{
             // Preserve one per-request namespace map across both conversions.
-            let model=crate::gemini_adapter::clean_model_id(model);
-            let (anthropic,bridge)=relay_protocol::CodexAnthropicBridge::prepare(payload,&model)?;
-            let mut response=self.send_claude_gemini((base_url,key),&anthropic,&model).await?;
+            let clean=crate::gemini_adapter::clean_model_id(model);
+            let (anthropic,bridge)=relay_protocol::CodexAnthropicBridge::prepare(payload,&clean)?;
+            let mut response=self.send_claude_gemini((base_url,key),&anthropic,(channel_id,model)).await?;
             response.extensions_mut().insert(bridge);
             return Ok(response);
         }
@@ -1030,6 +1103,9 @@ impl UpstreamRouter {
         } else {request.bearer_auth(key)};
         let mut response=request.json(&body).send().await
             .map_err(|_| RelayError::UpstreamFailed("responses upstream connection failed".into()))?;
+        if response.status().as_u16() == 429 {
+            return Err(self.rate_limit_error((channel_id, model), response.headers(), DEFAULT_RATE_LIMIT_COOLDOWN_SECS));
+        }
         if !response.status().is_success() {
             return Err(RelayError::UpstreamFailed(format!("responses upstream HTTP {}",response.status().as_u16())));
         }
@@ -1256,10 +1332,73 @@ mod cooldown_tests {
         let router = UpstreamRouter::new(ModelsCatalog { channels: vec![], models: vec![] }).unwrap();
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(reqwest::header::RETRY_AFTER, reqwest::header::HeaderValue::from_static("120"));
-        let error = router.rate_limit_error("fixture", &headers, 30);
+        let error = router.rate_limit_error(("fixture", "model-a"), &headers, DEFAULT_RATE_LIMIT_COOLDOWN_SECS);
+        assert_eq!(error.http_status(), 429);
+        assert_eq!(error.code(), "upstream_rate_limited");
         assert!(matches!(error, RelayError::UpstreamBackoff { retry_after_secs: 119..=120, .. }));
-        router.trip_cooldown("fixture", 10);
-        assert!((119..=120).contains(&router.cooldown_remaining("fixture")));
-        assert!(router.is_cooled("fixture"));
+        let key = UpstreamRouter::model_cooldown_key("fixture", "model-a");
+        router.trip_cooldown(&key, 10);
+        assert!((119..=120).contains(&router.cooldown_remaining(&key)));
+        assert!(router.is_model_cooled("fixture", "model-a"));
+    }
+
+    #[test]
+    fn model_scoped_429_does_not_block_sibling_model_on_same_channel() {
+        let router = UpstreamRouter::new(ModelsCatalog { channels: vec![], models: vec![] }).unwrap();
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, reqwest::header::HeaderValue::from_static("5"));
+        let error = router.rate_limit_error(
+            ("gemini-aistudio-free", "gemini-3.5-flash-lite"),
+            &headers,
+            DEFAULT_RATE_LIMIT_COOLDOWN_SECS,
+        );
+        assert!(matches!(error, RelayError::UpstreamBackoff { retry_after_secs: 4..=5, .. }));
+        assert!(router.is_model_cooled("gemini-aistudio-free", "gemini-3.5-flash-lite"));
+        assert!(!router.is_model_cooled("gemini-aistudio-free", "gemini-3.1-flash-lite"));
+        assert!(!router.is_cooled("gemini-aistudio-free"));
+        let cooling = router.model_cooling_error("gemini-aistudio-free", "gemini-3.5-flash-lite");
+        assert_eq!(cooling.http_status(), 429);
+        assert!(matches!(cooling, RelayError::UpstreamBackoff { retry_after_secs: 4..=5, .. }));
+
+        // Channel-wide faults (e.g. 5xx / auth / timeout) still cool all models with HTTP 502.
+        router.trip_cooldown("gemini-aistudio-free", 30);
+        assert!(router.is_model_cooled("gemini-aistudio-free", "gemini-3.1-flash-lite"));
+        let sibling_err = router.model_cooling_error("gemini-aistudio-free", "gemini-3.1-flash-lite");
+        assert_eq!(sibling_err.http_status(), 502);
+        assert!(matches!(sibling_err, RelayError::UpstreamFailed(_)));
+    }
+
+    #[test]
+    fn retry_after_parsing_respects_short_delays_and_clamps_bounds() {
+        let empty = reqwest::header::HeaderMap::new();
+        assert_eq!(
+            UpstreamRouter::parse_retry_after_secs(&empty, DEFAULT_RATE_LIMIT_COOLDOWN_SECS),
+            DEFAULT_RATE_LIMIT_COOLDOWN_SECS
+        );
+
+        let mut short = reqwest::header::HeaderMap::new();
+        short.insert(reqwest::header::RETRY_AFTER, reqwest::header::HeaderValue::from_static(" 7 "));
+        assert_eq!(UpstreamRouter::parse_retry_after_secs(&short, DEFAULT_RATE_LIMIT_COOLDOWN_SECS), 7);
+
+        let mut zero = reqwest::header::HeaderMap::new();
+        zero.insert(reqwest::header::RETRY_AFTER, reqwest::header::HeaderValue::from_static("0"));
+        assert_eq!(UpstreamRouter::parse_retry_after_secs(&zero, DEFAULT_RATE_LIMIT_COOLDOWN_SECS), 1);
+
+        let mut huge = reqwest::header::HeaderMap::new();
+        huge.insert(reqwest::header::RETRY_AFTER, reqwest::header::HeaderValue::from_static("999999"));
+        assert_eq!(
+            UpstreamRouter::parse_retry_after_secs(&huge, DEFAULT_RATE_LIMIT_COOLDOWN_SECS),
+            MAX_RATE_LIMIT_COOLDOWN_SECS
+        );
+
+        let mut invalid = reqwest::header::HeaderMap::new();
+        invalid.insert(
+            reqwest::header::RETRY_AFTER,
+            reqwest::header::HeaderValue::from_static("Wed, 21 Oct 2026 07:28:00 GMT"),
+        );
+        assert_eq!(
+            UpstreamRouter::parse_retry_after_secs(&invalid, DEFAULT_RATE_LIMIT_COOLDOWN_SECS),
+            DEFAULT_RATE_LIMIT_COOLDOWN_SECS
+        );
     }
 }
