@@ -113,6 +113,11 @@ impl RelayLedger {
             let cid = col_str(&row, 0);
             let is_owner = !owner_channel_id.is_empty() && cid == owner_channel_id;
             let models_csv = col_str(&row, 4);
+            // Free aliases are tied to their catalog owner. A generic pool
+            // must not silently turn a zero-priced alias into paid inference.
+            if model_id.starts_with("free:") && !owner_channel_id.is_empty() && !is_owner {
+                continue;
+            }
             let matched = is_owner
                 || models_csv.trim().is_empty()
                 || models_csv.split(',').any(|m| {

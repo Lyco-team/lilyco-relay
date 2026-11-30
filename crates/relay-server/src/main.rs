@@ -465,6 +465,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn free_alias_owner_payment_error_never_uses_paid_pool() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let owner_calls=Arc::new(AtomicUsize::new(0));
+        let paid_calls=Arc::new(AtomicUsize::new(0));
+        let owner_count=owner_calls.clone();
+        let paid_count=paid_calls.clone();
+        let mock=Router::new()
+            .route("/owner/chat/completions",post(move ||{
+                let count=owner_count.clone();
+                async move {count.fetch_add(1,Ordering::SeqCst);axum::http::StatusCode::PAYMENT_REQUIRED}
+            }))
+            .route("/paid/chat/completions",post(move ||{
+                let count=paid_count.clone();
+                async move {count.fetch_add(1,Ordering::SeqCst);axum::http::StatusCode::OK}
+            }));
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}",listener.local_addr().unwrap());
+        tokio::spawn(async move {axum::serve(listener,mock).await.unwrap();});
+        let db=RelayLedger::open(":memory:").await.unwrap();
+        for (id,provider,path) in [("owner","gemini_openai","owner"),("paid","openrouter","paid")] {
+            db.upsert_channel(&relay_core::ChannelUpsertReq {
+                id:id.into(),provider:provider.into(),
+                endpoint:relay_core::ChannelEndpoint{name:id.into(),base_url:format!("{url}/{path}"),
+                    api_key:"fixture-only".into(),policy:Default::default()},
+                routing:relay_core::ChannelRouting{models:vec!["*".into()],priority:100,weight:100,enabled:true}
+            }).await.unwrap();
+        }
+        // Deliberately use the broader lookup to verify router defense in depth.
+        let pool=db.find_live_channels("free:fixture").await.unwrap();
+        assert_eq!(pool.len(),2);
+        let model=ModelConfig{id:"free:fixture".into(),channel_id:"owner".into(),upstream_model:"fixture".into(),
+            input_per_m:0,output_per_m:0,allow_free:true,billing_mode:relay_core::BillingMode::Token,unit_credits:0};
+        let router=UpstreamRouter::new(ModelsCatalog{channels:vec![],models:vec![model.clone()]}).unwrap();
+        let req:relay_core::ChatReq=serde_json::from_value(serde_json::json!({"model":"free:fixture","stream":true,
+            "messages":[{"role":"user","content":"fixture"}]})).unwrap();
+        let err=router.open_chat_stream_with_pool(&model,&req,&pool).await.unwrap_err();
+        assert!(err.to_string().contains("owner stream HTTP 402"),"{err}");
+        let err=router.open_chat_stream_with_pool(&model,&req,&pool).await.unwrap_err();
+        assert!(err.to_string().contains("cooling down"),"{err}");
+        assert_eq!(owner_calls.load(Ordering::SeqCst),1);
+        assert_eq!(paid_calls.load(Ordering::SeqCst),0);
+    }
+
+    #[tokio::test]
     async fn gemini_unindexed_tool_stop_is_repaired_for_both_clients() {
         let (addr,ledger,key)=spawn_test_relay_with_provider("gemini_openai","gemini-2.5-flash").await;
         let client=reqwest::Client::new();

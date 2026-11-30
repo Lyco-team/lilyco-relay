@@ -435,7 +435,11 @@ impl UpstreamRouter {
         pool: &[LiveChannel],
     ) -> Result<UpstreamReply, RelayError> {
         let mut last_err: Option<RelayError> = None;
+        let pinned = model.id.starts_with("free:");
+        let mut owner_present = false;
         for lc in pool {
+            if pinned && lc.id != model.channel_id { continue; }
+            owner_present |= lc.id == model.channel_id;
             if self.is_cooled(&lc.id) || !self.try_consume_channel_quota(lc) {
                 continue;
             }
@@ -453,6 +457,9 @@ impl UpstreamRouter {
                 Err(e) => last_err = Some(e),
             }
         }
+        if pinned && owner_present {
+            return Err(last_err.unwrap_or_else(|| RelayError::UpstreamFailed("free model channel cooling down or quota unavailable".into())));
+        }
         match self.call_chat(model, req).await {
             Ok(r) => Ok(r),
             Err(e) => Err(last_err.unwrap_or(e)),
@@ -467,7 +474,11 @@ impl UpstreamRouter {
         pool: &[LiveChannel],
     ) -> Result<reqwest::Response, RelayError> {
         let mut last_err: Option<RelayError> = None;
+        let pinned = model.id.starts_with("free:");
+        let mut owner_present = false;
         for lc in pool {
+            if pinned && lc.id != model.channel_id { continue; }
+            owner_present |= lc.id == model.channel_id;
             if self.is_cooled(&lc.id) || !self.try_consume_channel_quota(lc) {
                 continue;
             }
@@ -484,6 +495,9 @@ impl UpstreamRouter {
                 Ok(resp) => return Ok(resp),
                 Err(e) => last_err = Some(e),
             }
+        }
+        if pinned && owner_present {
+            return Err(last_err.unwrap_or_else(|| RelayError::UpstreamFailed("free model channel cooling down or quota unavailable".into())));
         }
         if let Some(ch) = self.catalog.find_channel(&model.channel_id)
             && !self.is_cooled(&ch.id)
@@ -524,7 +538,7 @@ impl UpstreamRouter {
         })?;
         let status = resp.status();
         if !status.is_success() {
-            if status.as_u16() == 429 || status.is_server_error() {
+            if matches!(status.as_u16(), 401 | 402 | 403 | 429) || status.is_server_error() {
                 self.trip_cooldown(&ch.id, 30);
             }
             return Err(RelayError::UpstreamFailed(format!("upstream {} stream HTTP {}", ch.id, status.as_u16())));
@@ -585,7 +599,7 @@ impl UpstreamRouter {
             RelayError::UpstreamFailed(format!("upstream {} network timeout", ch.id))
         })?;
         let status = resp.status();
-        if status.as_u16() == 429 || status.is_server_error() {
+        if matches!(status.as_u16(), 401 | 402 | 403 | 429) || status.is_server_error() {
             self.trip_cooldown(&ch.id, 60);
             return Err(RelayError::UpstreamFailed(format!(
                 "upstream {} returned HTTP {}",

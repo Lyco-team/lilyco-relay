@@ -406,6 +406,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn free_alias_does_not_route_to_wildcard_paid_pool() {
+        let db = RelayLedger::open(":memory:").await.unwrap();
+        for (id, provider, pattern, priority) in [
+            ("gemini-owner", "gemini_openai", "gemini-*", 90),
+            ("paid-wildcard", "openrouter", "*", 100),
+            ("paid-prefix", "openrouter", "free:*", 110),
+        ] {
+            db.upsert_channel(&ChannelUpsertReq {
+                id: id.into(), provider: provider.into(),
+                endpoint: relay_core::ChannelEndpoint {
+                    name: id.into(), base_url: "https://fixture.invalid/v1".into(),
+                    api_key: "fixture-only".into(), policy: ChannelPolicy {
+                        model_mapping: Default::default(), daily_limit: 0,
+                    },
+                },
+                routing: relay_core::ChannelRouting {
+                    models: vec![pattern.into()], priority, weight: 100, enabled: true,
+                },
+            }).await.unwrap();
+        }
+        let free = db.find_live_channels_with_owner("free:gemini-test", "gemini-owner").await.unwrap();
+        assert_eq!(free.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["gemini-owner"]);
+        let paid = db.find_live_channels_with_owner("gemini-test", "gemini-owner").await.unwrap();
+        assert_eq!(paid.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["gemini-owner", "paid-wildcard"]);
+        db.toggle_channel("gemini-owner", false).await.unwrap();
+        assert!(db.find_live_channels_with_owner("free:gemini-test", "gemini-owner").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn channel_policy_live_pricing_and_async_tasks_work() {
         let db = RelayLedger::open(":memory:").await.unwrap();
         let mut mapping = std::collections::HashMap::new();
