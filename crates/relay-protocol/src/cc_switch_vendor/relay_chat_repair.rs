@@ -1,9 +1,11 @@
 //! Normalize the observed Gemini OpenAI-compatible tool SSE variant.
 //! Based on CC Switch's stable-ID missing-index resolution, but rejects
 //! ambiguous associations rather than merging unrelated calls.
+use super::codex_chat_common::GEMINI_SKIP_THOUGHT_SIGNATURE;
+use super::relay_signature_store::{GeminiSignatureStore, ReplayScope};
 use relay_core::{ChatToolCall, ChatToolCallFunction, ChatToolKind, RelayError};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 fn invalid() -> RelayError {
     RelayError::UpstreamFailed("invalid Gemini tool stream".into())
@@ -14,6 +16,7 @@ struct PendingCall {
     id: String,
     name: String,
     args: String,
+    signature: Option<String>,
 }
 
 impl PendingCall {
@@ -49,6 +52,24 @@ impl PendingCall {
                 target.push_str(text);
             }
         }
+        if let Some(value) = call.pointer("/extra_content/google/thought_signature") {
+            let signature = value
+                .as_str()
+                .filter(|s| {
+                    !s.trim().is_empty()
+                        && *s != GEMINI_SKIP_THOUGHT_SIGNATURE
+                        && s.len() <= 64 * 1024
+                })
+                .ok_or_else(invalid)?;
+            if self
+                .signature
+                .as_deref()
+                .is_some_and(|old| old != signature)
+            {
+                return Err(invalid());
+            }
+            self.signature = Some(signature.to_owned());
+        }
         if self.id.len() > 128 {
             return Err(invalid());
         }
@@ -73,6 +94,7 @@ impl PendingCall {
 pub struct GeminiChatRepair {
     tools: BTreeMap<u64, PendingCall>,
     terminal: bool,
+    complete_tools: bool,
 }
 impl GeminiChatRepair {
     fn resolve_index(&self, call: &Value) -> Result<u64, RelayError> {
@@ -157,15 +179,134 @@ impl GeminiChatRepair {
                 // Gemini's normal STOP can accompany real function calls.
                 // Only rewrite it after all calls are validated.
                 choice["finish_reason"] = json!("tool_calls");
+                self.complete_tools = true;
             }
+        }
+        Ok(())
+    }
+    /// Publish only validated upstream signatures from complete tool turns.
+    pub fn save_signatures(&self, replay: &GeminiChatReplay) -> Result<(), RelayError> {
+        if !self.complete_tools {
+            return Ok(());
+        }
+        for call in self.tools.values() {
+            let Some(signature) = call.signature.as_deref() else {
+                continue;
+            };
+            let (exposed, mut native) = tool_pair(&call.id, &call.name, &call.args)?;
+            native["thoughtSignature"] = json!(signature);
+            replay
+                .store
+                .record_upstream(replay.scope, &native, &exposed)?;
         }
         Ok(())
     }
 }
 
+/// Request-local capability attached by the authenticated upstream router.
+/// No credential, signature or request content is exposed through Debug.
+#[derive(Clone)]
+pub struct GeminiChatReplay {
+    store: Arc<GeminiSignatureStore>,
+    scope: ReplayScope,
+}
+impl GeminiChatReplay {
+    pub fn new(store: Arc<GeminiSignatureStore>, scope: ReplayScope) -> Self {
+        Self { store, scope }
+    }
+    pub fn restore_history(&self, body: &mut Value) -> Result<usize, RelayError> {
+        let messages = body["messages"].as_array_mut().ok_or_else(invalid)?;
+        let mut restored = 0;
+        for message in messages.iter_mut().filter(|m| m["role"] == "assistant") {
+            let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for call in calls {
+                if call.get("extra_content").is_some() {
+                    return Err(invalid());
+                }
+                let typed: ChatToolCall =
+                    serde_json::from_value(call.clone()).map_err(|_| invalid())?;
+                typed.validate()?;
+                let (exposed, mut native) =
+                    tool_pair(&typed.id, &typed.function.name, &typed.function.arguments)?;
+                if self
+                    .store
+                    .restore_if_known(self.scope, &exposed, &mut native)?
+                {
+                    call["extra_content"] =
+                        json!({"google":{"thought_signature":native["thoughtSignature"]}});
+                    restored += 1;
+                }
+            }
+        }
+        Ok(restored)
+    }
+}
+fn tool_pair(id: &str, name: &str, args: &str) -> Result<(Value, Value), RelayError> {
+    let args: Value = serde_json::from_str(args).map_err(|_| invalid())?;
+    if !args.is_object() {
+        return Err(invalid());
+    }
+    Ok((
+        json!({"type":"tool_use","id":id,"name":name,"input":args}),
+        json!({"functionCall":{"id":id,"name":name,"args":args}}),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn observed_chat_signature_restored_only_for_same_scope_and_call() {
+        use super::super::relay_signature_store::{ReplayPrincipal, ReplayRoute, SignatureLimits};
+        use std::time::Duration;
+        let store = Arc::new(
+            GeminiSignatureStore::new(SignatureLimits {
+                ttl: Duration::from_secs(60),
+                max_entries: 8,
+                max_bytes: 8192,
+                max_signature_bytes: 1024,
+            })
+            .unwrap(),
+        );
+        let scope = |owner| {
+            ReplayScope::new(
+                ReplayPrincipal {
+                    owner,
+                    key_id: "key",
+                },
+                ReplayRoute {
+                    channel_id: "channel",
+                    upstream_model: "gemini-3",
+                    endpoint: "https://fixture.invalid",
+                    credential_revision: "revision",
+                },
+                "chat-history",
+            )
+            .unwrap()
+        };
+        let a = GeminiChatReplay::new(store.clone(), scope("alice"));
+        let b = GeminiChatReplay::new(store, scope("bob"));
+        let mut repair = GeminiChatRepair::default();
+        let mut raw = json!({"choices":[{"delta":{"tool_calls":[{"id":"call_a","type":"function","function":{"name":"Read","arguments":"{\"b\":2,\"a\":1}"},"extra_content":{"google":{"thought_signature":"real-upstream-fixture"}}}]},"finish_reason":"stop"}]});
+        repair.repair(&mut raw).unwrap();
+        repair.save_signatures(&a).unwrap();
+        let request = json!({"messages":[{"role":"assistant","tool_calls":[{"id":"call_a","type":"function","function":{"name":"Read","arguments":"{\"a\":1,\"b\":2}"}}]}]});
+        let mut r = request.clone();
+        assert_eq!(a.restore_history(&mut r).unwrap(), 1);
+        assert_eq!(
+            r.pointer("/messages/0/tool_calls/0/extra_content/google/thought_signature")
+                .unwrap(),
+            "real-upstream-fixture"
+        );
+        let mut r = request.clone();
+        assert_eq!(b.restore_history(&mut r).unwrap(), 0);
+        let mut r = request;
+        r["messages"][0]["tool_calls"][0]["function"]["arguments"] = "{}".into();
+        assert!(a.restore_history(&mut r).is_err());
+    }
+
     #[test]
     fn gemini_unindexed_parallel_and_stop_repair() {
         let mut state = GeminiChatRepair::default();

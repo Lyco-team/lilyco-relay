@@ -88,4 +88,4 @@ mod relay_chat_shape;
 pub use relay_chat_shape::GeminiChatShape;
 
 mod relay_chat_repair;
-pub use relay_chat_repair::GeminiChatRepair;
+pub use relay_chat_repair::{GeminiChatRepair, GeminiChatReplay};

@@ -184,7 +184,7 @@ async fn reserve_chat_pipeline(
 async fn open_chat_stream_pipeline(st:&AppState,ip:&ClientIp,headers:&HeaderMap,req:&ChatReq)->Result<(reqwest::Response,BillingGuard),RelayError>{
     let (model,mut guard)=reserve_chat_pipeline(st,ip,headers,req).await?;
     let pool = st.ledger.find_live_channels_with_owner(&model.id, &model.channel_id).await.unwrap_or_default();
-    match st.router.open_chat_stream_with_pool(&model, req, &pool).await {
+    match st.router.open_chat_stream_scoped(&model, (req,guard.replay_principal().as_ref()), &pool).await {
         Ok(resp) => Ok((resp, guard)),
         Err(e) => {
             guard.set_outcome(RequestOutcome::Failed);

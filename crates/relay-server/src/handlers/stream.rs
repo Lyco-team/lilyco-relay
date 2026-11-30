@@ -56,6 +56,10 @@ impl BillingGuard {
         }}}
     }
 
+    pub(super) fn replay_principal(&self) -> Option<relay_protocol::ReplayPrincipal<'_>> {
+        self.billing.as_ref().map(|b|relay_protocol::ReplayPrincipal{owner:&b.hold.username,key_id:&b.hold.key_id})
+    }
+
     pub(super) fn set_outcome(&mut self, outcome: RequestOutcome) {
         self.observation.metrics.outcome = outcome;
     }
@@ -601,6 +605,7 @@ pub(super) fn stream_response(upstream: reqwest::Response, mut guard: BillingGua
         .filter(|route| route.provider == "gemini_openai")
         .map(|_| relay_protocol::GeminiChatShape::default());
     let mut repair = shape.as_ref().map(|_| relay_protocol::GeminiChatRepair::default());
+    let replay = upstream.extensions().get::<relay_protocol::GeminiChatReplay>().cloned();
     let stream = async_stream::stream! {
         let mut es = upstream.bytes_stream().eventsource();
         let mut translator = AnthropicStream::default();
@@ -672,6 +677,14 @@ pub(super) fn stream_response(upstream: reqwest::Response, mut guard: BillingGua
                 }
             }
         } else { Vec::new() };
+        if saw_done {
+            if let (Some(repair),Some(replay))=(&repair,&replay) {
+                if repair.save_signatures(replay).is_err() {
+                    saw_done=false;
+                    failure="Gemini signature provenance unavailable";
+                }
+            }
+        }
         guard.set_outcome(if saw_done { RequestOutcome::Success } else { RequestOutcome::Failed });
         let settled = guard.settle().await.is_ok();
         if saw_done && settled {

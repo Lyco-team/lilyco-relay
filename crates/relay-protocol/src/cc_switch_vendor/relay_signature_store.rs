@@ -225,6 +225,38 @@ impl GeminiSignatureStore {
         );
         Ok(())
     }
+    /// Optional lookup for Chat tool history. Unobserved/expired calls are
+    /// left unsigned for the vendor to validate. A known ID with altered
+    /// arguments must fail; never substitute another call's signature.
+    pub fn restore_if_known(
+        &self,
+        scope: ReplayScope,
+        exposed: &Value,
+        part: &mut Value,
+    ) -> Result<bool, RelayError> {
+        let binding = ToolBinding::from_exposed(exposed)?;
+        if !binding.matches_native(part)
+            || part.get("thoughtSignature").is_some()
+            || part.get("thought_signature").is_some()
+        {
+            return Err(invalid());
+        }
+        let key = (scope, hash_fields(&["relay/gemini-call/v1", binding.id]));
+        let mut state = self.state.lock().map_err(|_| unavailable())?;
+        state.prune(Instant::now());
+        let Some(entry) = state.entries.get(&key) else {
+            return Ok(false);
+        };
+        if entry.binding != binding.digest() {
+            return Err(invalid());
+        }
+        part.as_object_mut().ok_or_else(invalid)?.insert(
+            "thoughtSignature".into(),
+            Value::String(entry.signature.clone()),
+        );
+        Ok(true)
+    }
+
     /// Restore only the original signature on exactly matching tool history.
     /// Never accept a client-supplied signature or the desktop skip placeholder.
     pub fn restore(

@@ -1,4 +1,5 @@
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use relay_protocol::{GeminiChatReplay, GeminiSignatureStore, ReplayPrincipal, ReplayRoute, ReplayScope, SignatureLimits};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
@@ -80,6 +81,7 @@ pub struct UpstreamRouter {
     client: Client,
     catalog: ModelsCatalog,
     state: RouterState,
+    gemini_signatures: Arc<GeminiSignatureStore>,
 }
 
 fn now_unix() -> u64 {
@@ -122,6 +124,12 @@ impl UpstreamRouter {
             client,
             catalog,
             state: RouterState::default(),
+            gemini_signatures: Arc::new(GeminiSignatureStore::new(SignatureLimits {
+                ttl: Duration::from_secs(2 * 60 * 60),
+                max_entries: 8192,
+                max_bytes: 32 * 1024 * 1024,
+                max_signature_bytes: 64 * 1024,
+            })?),
         })
     }
 
@@ -473,6 +481,17 @@ impl UpstreamRouter {
         req: &ChatReq,
         pool: &[LiveChannel],
     ) -> Result<reqwest::Response, RelayError> {
+        self.open_chat_stream_scoped(model, (req, None), pool).await
+    }
+
+    /// Authenticated principal is derived from the ledger hold, never request metadata.
+    pub async fn open_chat_stream_scoped(
+        &self,
+        model: &ModelConfig,
+        request: (&ChatReq, Option<&ReplayPrincipal<'_>>),
+        pool: &[LiveChannel],
+    ) -> Result<reqwest::Response, RelayError> {
+        let (req, principal) = request;
         let mut last_err: Option<RelayError> = None;
         let pinned = model.id.starts_with("free:");
         let mut owner_present = false;
@@ -491,7 +510,7 @@ impl UpstreamRouter {
                 weight: 100,
                 enabled: true,
             };
-            match self.open_openai_stream(&ch, &effective, req, lc.api_key.expose_secret()).await {
+            match self.open_openai_stream(&ch, &effective, req, (lc.api_key.expose_secret(), principal)).await {
                 Ok(resp) => return Ok(resp),
                 Err(e) => last_err = Some(e),
             }
@@ -504,7 +523,7 @@ impl UpstreamRouter {
             && let Ok(api_key) = std::env::var(&ch.api_key_env)
             && !api_key.trim().is_empty()
         {
-            return self.open_openai_stream(ch, model, req, &api_key).await;
+            return self.open_openai_stream(ch, model, req, (&api_key, principal)).await;
         }
         Err(last_err.unwrap_or_else(|| RelayError::UpstreamFailed("no live upstream channel".into())))
     }
@@ -514,8 +533,9 @@ impl UpstreamRouter {
         ch: &ChannelConfig,
         model: &ModelConfig,
         req: &ChatReq,
-        api_key: &str,
+        auth: (&str, Option<&ReplayPrincipal<'_>>),
     ) -> Result<reqwest::Response, RelayError> {
+        let (api_key, principal) = auth;
         let url = format!("{}/chat/completions", ch.base_url.trim_end_matches('/'));
         let upstream_model = Self::resolve_upstream_model(ch, model);
         let mut body = serde_json::to_value(req)
@@ -526,6 +546,12 @@ impl UpstreamRouter {
         object.insert("model".into(), serde_json::json!(upstream_model));
         object.insert("stream".into(), serde_json::json!(true));
         object.insert("stream_options".into(), serde_json::json!({ "include_usage": true }));
+        let replay = if ch.provider == "gemini_openai" {
+            principal.map(|principal| self.gemini_replay_context(ch, model, (api_key, principal))).transpose()?
+        } else { None };
+        if let Some(replay) = &replay {
+            let _restored = replay.restore_history(&mut body)?;
+        }
         let mut builder = self.client.post(&url).bearer_auth(api_key).json(&body);
         if ch.provider == "openrouter" {
             builder = builder
@@ -544,7 +570,26 @@ impl UpstreamRouter {
             return Err(RelayError::UpstreamFailed(format!("upstream {} stream HTTP {}", ch.id, status.as_u16())));
         }
         resp.extensions_mut().insert(RouteIdentity { provider: ch.provider.clone(), channel_id: ch.id.clone() });
+        if let Some(replay) = replay { resp.extensions_mut().insert(replay); }
         Ok(resp)
+    }
+
+    fn gemini_replay_context(
+        &self, ch:&ChannelConfig, model:&ModelConfig,
+        auth:(&str, &ReplayPrincipal<'_>),
+    ) -> Result<GeminiChatReplay, RelayError> {
+        let (credential, principal) = auth;
+        // Fingerprint the effective credential in memory. It is never logged,
+        // exposed, or used as a new authentication token.
+        let digest = ring::digest::digest(&ring::digest::SHA256, credential.as_bytes());
+        let revision = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let effective = Self::resolve_upstream_model(ch, model);
+        let scope = ReplayScope::new(
+            ReplayPrincipal{owner:principal.owner,key_id:principal.key_id},
+            ReplayRoute{channel_id:&ch.id,upstream_model:&effective,endpoint:&ch.base_url,credential_revision:&revision},
+            &format!("chat-tool-history:{}",model.id),
+        )?;
+        Ok(GeminiChatReplay::new(self.gemini_signatures.clone(),scope))
     }
 
     /// Forward validated ChatReq to Google AI Studio (Gemini), OpenRouter, or OpenAI-compatible upstream.

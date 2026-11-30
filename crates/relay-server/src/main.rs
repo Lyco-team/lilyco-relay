@@ -57,6 +57,20 @@ mod tests {
                     let body=frames.iter().map(|v|format!("data: {v}\n\n")).collect::<String>()+"data: [DONE]\n\n";
                     return ([("content-type","text/event-stream")],body).into_response();
                 }
+                if request["stream"]==true && request["messages"][0]["content"]=="gemini-signed-fixture" {
+                    let frames=if request["messages"].as_array().unwrap().len()>1{
+                        let call=&request["messages"][1]["tool_calls"][0];
+                        assert_eq!(call["id"],"call_signed");
+                        assert_eq!(call["extra_content"]["google"]["thought_signature"],"fixture-upstream-signature");
+                        assert_eq!(request["messages"][2]["tool_call_id"],"call_signed");
+                        vec![serde_json::json!({"choices":[{"index":0,"delta":{"content":"Read complete"},"finish_reason":"stop"}]})]
+                    }else{
+                        vec![serde_json::json!({"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"id":"call_signed","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"fixture.txt\"}"},"extra_content":{"google":{"thought_signature":"fixture-upstream-signature"}}}]}}]}),
+                            serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})]
+                    };
+                    let body=frames.iter().chain(std::iter::once(&serde_json::json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":8}}))).map(|v|format!("data: {v}\n\n")).collect::<String>()+"data: [DONE]\n\n";
+                    return ([("content-type","text/event-stream")],body).into_response();
+                }
                 if request["stream"]==true && request["messages"][0]["content"]=="gemini-unindexed-fixture" {
                     let frames=[
                         serde_json::json!({"id":"fixture","model":"gemini-2.5-flash","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"id":"call_a","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"fixture.txt\"}"}}]},"finish_reason":"stop"}]}),
@@ -506,6 +520,29 @@ mod tests {
         assert!(err.to_string().contains("cooling down"),"{err}");
         assert_eq!(owner_calls.load(Ordering::SeqCst),1);
         assert_eq!(paid_calls.load(Ordering::SeqCst),0);
+    }
+
+    #[tokio::test]
+    async fn gemini_chat_signature_replays_through_authenticated_http() {
+        let (addr,ledger,key)=spawn_test_relay_with_provider("gemini_openai","gemini-2.5-flash").await;
+        let client=reqwest::Client::new();
+        let url=format!("http://{addr}/v1/chat/completions");
+        let mut request=serde_json::json!({"model":"gemini-2.5-flash","stream":true,
+            "tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}],
+            "messages":[{"role":"user","content":"gemini-signed-fixture"}]});
+        let first=client.post(&url).bearer_auth(&key).json(&request).send().await.unwrap().text().await.unwrap();
+        assert!(first.contains("call_signed")&&first.contains("\"finish_reason\":\"tool_calls\"")&&first.contains("[DONE]"),"{first}");
+        request["messages"].as_array_mut().unwrap().extend([
+            serde_json::json!({"role":"assistant","tool_calls":[{"id":"call_signed","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"fixture.txt\"}"}}]}),
+            serde_json::json!({"role":"tool","tool_call_id":"call_signed","content":"fixture result"})
+        ]);
+        let second=client.post(&url).bearer_auth(&key).json(&request).send().await.unwrap().text().await.unwrap();
+        assert!(second.contains("Read complete")&&second.contains("[DONE]"),"{second}");
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,98);
+        request["messages"][1]["tool_calls"][0]["function"]["arguments"]="{\"path\":\"tampered.txt\"}".into();
+        let bad=client.post(&url).bearer_auth(&key).json(&request).send().await.unwrap();
+        assert_eq!(bad.status(),400);
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,98);
     }
 
     #[tokio::test]
