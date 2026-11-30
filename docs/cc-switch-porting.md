@@ -55,3 +55,9 @@ MIT 许可与版权：third_party/cc-switch/LICENSE。参考源码位于 ~/code/
 - gemini_openai routes Responses to the existing CC Switch Chat converter. No existing channel provider or model configuration needs rewriting. Native Responses channels remain unchanged.
 - Validate bounded client_metadata and prompt_cache_key as local-only hints; never forward them. Accept namespace function tool lists through the vendored converter, reject duplicate identities and unsupported tools. Allow the CLI default optional encrypted-content selector only with no requested reasoning effort and no encrypted history; never synthesize encrypted state. Unknown fields remain rejected.
 - Tests: 322 default workspace tests passed; separate ignored real Codex CLI smoke test passed against an isolated mock upstream and test ledger. Real provider quota, multi-turn tool use on dev, and full encrypted reasoning remain unverified.
+
+## Codex / Anthropic conversion core, stage 1
+
+- Dedicated worktree: ~/code/lilyco-relay-cc-port, feat/cc-switch-full-port, based on 653b0f0. Original worktree and untracked deploy/moss/ preserved.
+- Vendored transform_codex_anthropic.rs and streaming_codex_anthropic.rs at the pinned CC Switch revision; retained upstream tests. Extracted model-capability helpers from thinking_optimizer.rs and tool input sanitizers from transform_responses.rs. Adapted imports and the local error enum, without a Tauri runtime.
+- Restored the two deferred cross-protocol namespace regression tests, both passed. Protocol suite: 393 passed. Full reverse converter and HTTP routing remain separate tasks. No native signature or encrypted-state replay is enabled at the public Relay boundary merely by importing these pure modules.

@@ -35,20 +35,25 @@ mod codex_responses_sse;
 mod inline_think;
 mod json_canonical;
 mod sse;
+mod streaming_codex_anthropic;
 mod streaming_codex_chat;
+mod thinking_optimizer;
 mod tool_media;
 mod transform;
+mod transform_codex_anthropic;
 mod transform_codex_chat;
+mod transform_responses;
 
 mod error {
     #[derive(Debug)]
     pub enum ProxyError {
         TransformError(String),
+        InvalidRequest(String),
     }
     impl std::fmt::Display for ProxyError {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             match self {
-                Self::TransformError(msg) => f.write_str(msg),
+                Self::TransformError(msg) | Self::InvalidRequest(msg) => f.write_str(msg),
             }
         }
     }
