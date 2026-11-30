@@ -79,3 +79,24 @@ Actual CC Switch request log returned invalid_input: tool description exceeds 80
 - A direct dev request with an invalid API key returned HTTP 401, confirming that the dev route enforces Relay authentication. No authenticated model request was made to dev and no paid upstream was called.
 - Added scripts/claude-code-dev-smoke.sh. It isolates Claude Code configuration, verifies that the selected model is advertised with allow_free=true and zero input/output rates, then runs one real CLI request. To complete the authenticated dev test, create a temporary API key restricted to free:gemma-4-31b with a small quota and short expiry, set ANTHROPIC_API_KEY in the local shell, and run ./scripts/claude-code-dev-smoke.sh. Do not paste the key into chat; revoke it after the test.
 - Production was not deployed. No push, top-up, real paid usage, user-key change, or modification to the untracked deploy/moss/ directory occurred.
+
+## Structured-output compatibility (2026-11-30)
+
+Goal: preserve the caller-provided JSON Schema rather than reject Anthropic
+output_config.format or rely on prompt-only formatting.
+
+Design: map Anthropic json_schema to the typed Chat Completions
+response_format.json_schema contract with strict=true; preserve effort independently.
+Bound schema size to 64 KiB, reject unsupported format kinds/non-object schemas,
+and account for schema bytes in prompt-token estimation. The existing upstream
+serialization, authentication, routing, and billing pipeline remains in use.
+No evaluator verdict is generated or repaired by the relay.
+
+Verification: protocol regression and isolated Gemini-compatible HTTP upstream
+fixture confirm exact schema forwarding, JSON text round-trip and one ledger
+settlement. Workspace check, tests (331 passed, one ignored with YSM_ENGINE_DIR),
+and clippy passed; repository-wide rustfmt has existing baseline differences.
+Actual CC Switch schema forwarding, streaming structured output, and live Goal
+completion remain unverified. Upstream providers may reject unsupported schemas;
+no claim is made that every provider enforces them. No production deployment.
+Rollback: revert this change on the development branch.

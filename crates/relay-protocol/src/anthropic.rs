@@ -3,6 +3,7 @@ use relay_core::{
     ChatToolChoice, ChatToolChoiceFunction, ChatToolChoiceMode, ChatToolChoiceName,
     ChatToolFunction, ChatToolKind, ContentPart, ImageUrlPart, ReasoningEffort, RelayError,
 };
+use relay_core::types::{ChatJsonSchema, ChatResponseFormat};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -234,16 +235,23 @@ impl AnthropicMsgReq {
                 "messages must be 1..256 items".into(),
             ));
         }
-        if self
-            .output_config
-            .as_ref()
-            .is_some_and(|config| config.format.is_some())
-        {
-            return Err(RelayError::InvalidInput(
-                "Anthropic output_config.format is not supported by the current upstream adapter"
-                    .into(),
-            ));
-        }
+        let response_format = self.output_config.as_ref()
+            .and_then(|config| config.format.as_ref())
+            .map(|format| {
+                if format.kind != "json_schema" {
+                    return Err(RelayError::InvalidInput(
+                        "unsupported Anthropic output format".into(),
+                    ));
+                }
+                Ok(ChatResponseFormat::JsonSchema {
+                    json_schema: ChatJsonSchema {
+                        name: "anthropic_output".into(),
+                        schema: format.schema.clone(),
+                        strict: true,
+                    },
+                })
+            })
+            .transpose()?;
 
         let mut messages = Vec::new();
         if let Some(system) = &self.system {
@@ -296,6 +304,7 @@ impl AnthropicMsgReq {
             reasoning_effort,
             parallel_tool_calls,
             stream_options: None,
+            response_format,
         };
         request.validate()?;
         Ok(request)
@@ -657,6 +666,34 @@ mod tests {
         assert_eq!(chat.messages[0].tool_calls[0].id, "call_1");
         assert_eq!(chat.messages[1].role, "tool");
         assert_eq!(chat.messages[1].tool_call_id.as_deref(), Some("call_1"));
+    }
+
+    #[test]
+    fn preserves_structured_output_schema_and_effort() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"value": {"type": "boolean"}},
+            "required": ["value"],
+            "additionalProperties": false
+        });
+        let request: AnthropicMsgReq = serde_json::from_value(serde_json::json!({
+            "model": "gemini-2.5-flash",
+            "max_tokens": 128,
+            "messages": [{"role": "user", "content": "Return a boolean object"}],
+            "output_config": {"effort": "low", "format": {"type": "json_schema", "schema": schema}}
+        })).expect("valid structured output request");
+        let chat = request.to_chat_req().expect("preserve structured output");
+        let wire = serde_json::to_value(&chat).expect("serialize");
+        assert_eq!(wire["response_format"]["type"], "json_schema");
+        assert_eq!(wire["response_format"]["json_schema"]["schema"], schema);
+        assert_eq!(wire["response_format"]["json_schema"]["strict"], true);
+        assert_eq!(wire["reasoning_effort"], "low");
+        let mut invalid = request.clone();
+        invalid.output_config.as_mut().unwrap().format.as_mut().unwrap().schema =
+            serde_json::json!(["not an object"]);
+        assert!(invalid.to_chat_req().is_err());
+        invalid.output_config.as_mut().unwrap().format.as_mut().unwrap().kind = "unknown".into();
+        assert!(invalid.to_chat_req().is_err());
     }
 
     #[test]

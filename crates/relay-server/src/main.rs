@@ -57,6 +57,26 @@ mod tests {
                     let body=frames.iter().map(|v|format!("data: {v}\n\n")).collect::<String>()+"data: [DONE]\n\n";
                     return ([("content-type","text/event-stream")],body).into_response();
                 }
+                if request["messages"][0]["content"] == "structured-output-fixture" {
+                    assert_eq!(request["response_format"], serde_json::json!({
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": "anthropic_output",
+                            "strict": true,
+                            "schema": {
+                                "type": "object",
+                                "properties": {"value": {"type": "boolean"}},
+                                "required": ["value"],
+                                "additionalProperties": false
+                            }
+                        }
+                    }));
+                    return axum::Json(serde_json::json!({
+                        "id": "structured-fixture",
+                        "choices": [{"message": {"role": "assistant", "content": "{\"value\":true}"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 12, "completion_tokens": 8}
+                    })).into_response();
+                }
                 if request["stream"] == true {
                     if request["model"].as_str().is_some_and(|model| model.starts_with("gpt-")) {
                         assert_eq!(request["reasoning_effort"], "high");
@@ -367,6 +387,34 @@ mod tests {
         let stats = ledger.dashboard_stats().await.unwrap();
         assert_eq!(stats.total_requests,3);
         assert_eq!(stats.total_credits_charged,3);
+    }
+
+    #[tokio::test]
+    async fn anthropic_structured_output_reaches_chat_upstream() {
+        let (addr, ledger, key) =
+            spawn_test_relay_with_provider("gemini_openai", "gemini-2.5-flash").await;
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr}/v1/messages"))
+            .header("x-api-key", &key)
+            .json(&serde_json::json!({
+                "model": "gemini-2.5-flash",
+                "max_tokens": 128,
+                "messages": [{"role": "user", "content": "structured-output-fixture"}],
+                "output_config": {"format": {"type": "json_schema", "schema": {
+                    "type": "object",
+                    "properties": {"value": {"type": "boolean"}},
+                    "required": ["value"],
+                    "additionalProperties": false
+                }}}
+            }))
+            .send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        let result: serde_json::Value = response.json().await.unwrap();
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(text).unwrap(),
+            serde_json::json!({"value": true}));
+        assert_eq!(ledger.dashboard_stats().await.unwrap().total_requests, 1);
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits, 99);
     }
 
     #[tokio::test]

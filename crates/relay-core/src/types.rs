@@ -244,6 +244,36 @@ pub struct ChatStreamOptions {
     pub include_usage: bool,
 }
 
+/// Structured output contract at the OpenAI-compatible wire boundary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ChatResponseFormat {
+    JsonSchema { json_schema: ChatJsonSchema },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatJsonSchema {
+    pub name: String,
+    pub schema: serde_json::Value,
+    pub strict: bool,
+}
+
+impl ChatJsonSchema {
+    fn validate(&self) -> Result<(), RelayError> {
+        validate_tool_name(&self.name)?;
+        if !self.schema.is_object() {
+            return Err(RelayError::InvalidInput("response schema must be a JSON object".into()));
+        }
+        let size = serde_json::to_vec(&self.schema)
+            .map_err(|_| RelayError::InvalidInput("response schema serialization failed".into()))?.len();
+        if size > 64 * 1024 {
+            return Err(RelayError::InvalidInput("response schema exceeds 64 KiB".into()));
+        }
+        Ok(())
+    }
+}
+
 /// Strictly typed OpenAI Chat Completions request.
 /// rule-of-4 exception: this external wire DTO mirrors the versioned OpenAI request contract.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -273,6 +303,8 @@ pub struct ChatReq {
     pub parallel_tool_calls: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_options: Option<ChatStreamOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<ChatResponseFormat>,
 }
 
 impl ChatReq {
@@ -346,6 +378,9 @@ impl ChatReq {
         if self.stop.len() > 4 || self.stop.iter().any(|v| v.is_empty() || v.len() > 256) {
             return Err(RelayError::InvalidInput("stop must contain at most 4 strings of 1..256 chars".into()));
         }
+        if let Some(ChatResponseFormat::JsonSchema { json_schema }) = &self.response_format {
+            json_schema.validate()?;
+        }
         if self.stream_options.is_some() && !self.stream {
             return Err(RelayError::InvalidInput("stream_options requires stream=true".into()));
         }
@@ -366,7 +401,10 @@ impl ChatReq {
                 + tool.function.name.len()
                 + tool.function.description.as_deref().unwrap_or("").len()
         }).sum();
-        (((message_chars + tool_chars) / 3).max(8)) as u64
+        let schema_chars = self.response_format.as_ref()
+            .and_then(|format| serde_json::to_vec(format).ok())
+            .map_or(0, |encoded| encoded.len());
+        (((message_chars + tool_chars + schema_chars) / 3).max(8)) as u64
     }
 }
 
