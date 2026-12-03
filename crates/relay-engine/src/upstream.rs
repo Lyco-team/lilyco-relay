@@ -329,6 +329,7 @@ impl UpstreamRouter {
                     allow_free: free_flag,
                     billing_mode: BillingMode::Token,
                     unit_credits: 0,
+                    capabilities: Vec::new(),
                 },
             );
             added += 1;
@@ -477,6 +478,16 @@ impl UpstreamRouter {
 
     fn is_model_cooled(&self, channel_id: &str, upstream_model: &str) -> bool {
         self.model_cooldown_remaining(channel_id, upstream_model) > 0
+    }
+
+    /// Returns `true` when neither the owning channel nor the resolved `(channel, upstream_model)`
+    /// is currently in an active cooldown window.
+    pub fn is_model_available(&self, model: &ModelConfig) -> bool {
+        if let Some(ch) = self.catalog.find_channel(&model.channel_id) {
+            let upstream = Self::resolve_upstream_model(ch, model);
+            return !self.is_model_cooled(&ch.id, &upstream);
+        }
+        !self.is_model_cooled(&model.channel_id, &model.upstream_model)
     }
 
     fn trip_cooldown(&self, key: &str, secs: u64) {

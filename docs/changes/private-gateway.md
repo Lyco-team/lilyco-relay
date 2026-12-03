@@ -1,39 +1,31 @@
-# Private inference gateway (payments deferred)
+# Private inference gateway & capability-aware availability-first failover
 
 Goal: separate personal inference from the old user database and portal,
-without changing the existing dev deployment or client configuration.
+merge model-scoped 429 cooldown / HTTP 429 Retry-After passthrough from dev
+(`9484780`), and enable capability-aware, availability-first automatic
+failover for requests using `tools` and `json_schema`.
 
-Use the existing data-plane binary `relay-proxy`, with a new owner-only
-instance directory (0700). Supply a gateway.toml and models.toml as regular
-files under the directory, with absolute storage.db_path set to personal.db
-in that directory and storage.models_file pointing to its models.toml.
-Copy the i18n files separately. Set server.bind to a loopback address,
-security.trusted_proxies to [], require_paid_wallet to true, and a bounded
-max_rpm_per_ip. The proxy does not expose payment or portal admin endpoints.
+Design & Why:
+- Explicit model capabilities (`ModelCapability` in `relay-core`): models in
+  `models.toml` declare verified capabilities (`capabilities = ["tools",
+  "json_schema", "vision", "reasoning"]`). Unverified capabilities are never
+  guessed, so plain-text-only models are never selected for tool calls or
+  structured outputs.
+- Availability-first routing (`fallback.rs` + `UpstreamRouter::is_model_available`):
+  candidate models matching the request's required capabilities are ordered
+  with currently un-cooled models ahead of cooled ones, deduplicated by
+  `(channel_id, upstream_model)` so sibling models on a shared channel can
+  still fail over after a model-scoped 429.
+- Private gateway bootstrap (`PrivateGateway::bootstrap`): preserves catalog
+  declaration priority order and automatically wires `fallback_models` (up to
+  4 models) onto the issued `private-api` key when multiple zero-rated models
+  are configured.
+- Zero-trust validation, key scopes, `0700`/`0600` file permissions, and zero
+  paid debit are preserved.
 
-Configure independently authorized upstream credentials as environment
-variables referenced by the enabled channels in models.toml. Only explicitly
-zero-rated free token aliases are accepted in this first private mode.
-Verify actual provider pricing/availability before configuration; the local
-pricing flag alone is not proof that the provider is free. No credentials
-or accounts are copied from the old database.
+Verification:
+- `cargo check --workspace --locked` and `./scripts/test-workspace.sh`
+- `python3 scripts/test-private-gateway.py target/debug/relay-proxy`
 
-Run `relay-proxy --init-private INSTANCE_DIR` once, then
-`relay-proxy --private INSTANCE_DIR`. The scoped API key is written to api-key
-with mode 0600, not printed. Use a trusted local connection or SSH tunnel;
-do not publicly expose an unverified instance. Existing database/key files
-are refused at initialization. Newly issued keys use OS cryptographic random
-bytes rather than predictable account/name/timestamp input.
-
-Verification: build relay-proxy, then run
-`python3 scripts/test-private-gateway.py PATH_TO_RELAY_PROXY`.
-The test uses two temporary databases and a local mock upstream. It verifies
-cross-instance key isolation, authentication, no reinitialization, unknown
-model rejection, Chat/SSE and Anthropic JSON Schema/SSE. Full workspace tests:
-790 passed, zero failed, one ignored. No actual provider inference or payment
-was performed. Existing dev has no independent environment-configured free
-upstream credential; real private deployment remains blocked until supplied.
-
-Rollback: discard the new instance directory only after its owner confirms;
-no migration or change to the old database. Monthly cards, payment flows,
-all-endpoint failover and public exposure are explicitly deferred.
+Rollback: discard the new instance directory or revert this commit; no
+migration or change to the old database or dev deployment.

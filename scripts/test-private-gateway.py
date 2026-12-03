@@ -25,6 +25,7 @@ OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 class Fixture(http.server.BaseHTTPRequestHandler):
     calls = 0
+    throttled_calls = 0
 
     def log_message(self, *_):
         pass
@@ -33,25 +34,50 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         assert self.path == "/chat/completions"
         assert self.headers["Authorization"] == "Bearer test-only-local-upstream"
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if data["model"] == "throttled-model":
+            Fixture.throttled_calls += 1
+            self.send_response(429)
+            self.send_header("Retry-After", "15")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         assert data["model"] == "fixture-model"
         Fixture.calls += 1
         content = "fixture ok"
-        if "response_format" in data:
+        tool_calls = None
+        finish_reason = "stop"
+        if data.get("tools"):
+            tool_calls = [{
+                "id": "call_priv_1",
+                "type": "function",
+                "function": {"name": "read_file", "arguments": '{"path":"README.md"}'},
+            }]
+            content = None
+            finish_reason = "tool_calls"
+        elif "response_format" in data:
             assert data["response_format"]["type"] == "json_schema"
             assert data["response_format"]["json_schema"]["schema"]["properties"]["label"]["type"] == "string"
             content = '{"label":"fixture"}'
         usage = {"prompt_tokens": 12, "completion_tokens": 8}
         if data.get("stream"):
+            delta = {"role": "assistant"}
+            if content is not None:
+                delta["content"] = content
+            if tool_calls is not None:
+                delta["tool_calls"] = [{"index": 0, **tool_calls[0]}]
             frames = [
-                {"id": "fixture", "model": "fixture-model", "choices": [{"index": 0, "delta": {"role": "assistant", "content": content}}]},
-                {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                {"id": "fixture", "model": "fixture-model", "choices": [{"index": 0, "delta": delta}]},
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}]},
                 {"choices": [], "usage": usage},
             ]
             payload = ("".join("data: " + json.dumps(f) + "\n\n" for f in frames) + "data: [DONE]\n\n").encode()
             mime = "text/event-stream"
         else:
+            msg = {"role": "assistant", "content": content}
+            if tool_calls is not None:
+                msg["tool_calls"] = tool_calls
             payload = json.dumps({"id": "fixture", "model": "fixture-model", "choices": [
-                {"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}], "usage": usage}).encode()
+                {"message": msg, "finish_reason": finish_reason}], "usage": usage}).encode()
             mime = "application/json"
         self.send_response(200)
         self.send_header("Content-Type", mime)
@@ -96,6 +122,24 @@ id = "private-fixture"
 provider = "openai_compat"
 base_url = "http://127.0.0.1:{upstream_port}"
 api_key_env = "PRIVATE_FIXTURE_TOKEN"
+
+[[models]]
+id = "free:throttled"
+channel_id = "private-fixture"
+upstream_model = "throttled-model"
+input_per_m = 0
+output_per_m = 0
+allow_free = true
+capabilities = ["tools", "json_schema"]
+
+[[models]]
+id = "free:plain-only"
+channel_id = "private-fixture"
+upstream_model = "plain-model"
+input_per_m = 0
+output_per_m = 0
+allow_free = true
+
 [[models]]
 id = "free:fixture"
 channel_id = "private-fixture"
@@ -103,6 +147,7 @@ upstream_model = "fixture-model"
 input_per_m = 0
 output_per_m = 0
 allow_free = true
+capabilities = ["tools", "json_schema"]
 """)
 
 def invoke(args, success=True):
@@ -180,7 +225,23 @@ with tempfile.TemporaryDirectory(prefix="relay-private-fixture-") as tmp:
         status, raw = request(a, "/v1/messages", {**anthropic, "stream": True}, first_key)
         assert status == 200 and b"message_stop" in raw and b"label" in raw
         assert Fixture.calls == 4
-        print("PASS: authenticated OpenAI chat + SSE and Anthropic JSON Schema + SSE")
+
+        # Availability-first capability-aware failover: free:throttled hits 429 -> skips free:plain-only -> succeeds on free:fixture
+        throttled_schema = {**anthropic, "model": "free:throttled"}
+        status, raw = request(a, "/v1/messages", throttled_schema, first_key)
+        assert status == 200 and json.loads(json.loads(raw)["content"][0]["text"]) == {"label": "fixture"}
+        throttled_tools = {
+            "model": "free:throttled",
+            "max_tokens": 128,
+            "messages": [{"role": "user", "content": "read README"}],
+            "tools": [{"name": "read_file", "description": "Read", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}}],
+        }
+        status, raw = request(a, "/v1/messages", throttled_tools, first_key)
+        msg = json.loads(raw)
+        assert status == 200 and msg["stop_reason"] == "tool_use" and msg["content"][0]["name"] == "read_file"
+        assert Fixture.throttled_calls == 1
+        assert Fixture.calls == 6
+        print("PASS: authenticated OpenAI chat + SSE, Anthropic JSON Schema + SSE, and capability-aware failover")
     finally:
         for child in children:
             stop(child)

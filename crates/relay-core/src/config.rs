@@ -99,6 +99,19 @@ pub enum BillingMode {
     PerSecond,
 }
 
+/// Explicitly declared model capabilities in `models.toml` (<= 4 variants, Rule of 4).
+/// Unverified capabilities are never assumed for cross-model failover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelCapability {
+    Tools,
+    JsonSchema,
+    Vision,
+    Reasoning,
+}
+
+/// Model catalog entry.
+/// rule-of-4 exception: TOML catalog model entry mirrors external pricing, routing, and capability contract.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelConfig {
@@ -113,6 +126,8 @@ pub struct ModelConfig {
     pub billing_mode: BillingMode,
     #[serde(default)]
     pub unit_credits: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<ModelCapability>,
 }
 
 impl ModelConfig {
@@ -121,6 +136,11 @@ impl ModelConfig {
         self.id.starts_with("free:") && self.allow_free
             && self.input_per_m == 0 && self.output_per_m == 0
             && self.billing_mode == BillingMode::Token && self.unit_credits == 0
+    }
+
+    /// Returns true only when every required capability is explicitly declared on this model.
+    pub fn supports_capabilities(&self, required: &[ModelCapability]) -> bool {
+        required.iter().all(|cap| self.capabilities.contains(cap))
     }
 
     /// Compute fixed/unit credits for non-token endpoints (`per_call` / `per_second`).
@@ -206,6 +226,7 @@ mod tests {
             allow_free,
             billing_mode: mode,
             unit_credits,
+            capabilities: Vec::new(),
         }
     }
 

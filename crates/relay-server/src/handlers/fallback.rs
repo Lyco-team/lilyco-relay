@@ -1,29 +1,60 @@
-//! Opt-in cross-model failover for zero-rated, plain-text chat.
-use crate::state::AppState;
-use axum::http::HeaderMap;
-use relay_core::{ChatContent, ChatReq, ClientIp, ContentPart, ModelConfig, RelayError};
+//! Capability-aware, availability-first failover for zero-rated models.
+use std::collections::HashSet;
 
-/// No cross-model retry for tool histories, reasoning controls, vision or JSON
-/// schemas until the catalog has independently verified capability metadata.
-pub(super) fn supports_request(req: &ChatReq) -> bool {
-    req.tools.is_empty()
-        && req.tool_choice.is_none()
-        && req.parallel_tool_calls.is_none()
-        && req.response_format.is_none()
-        && req.reasoning_effort.is_none()
-        && req.top_k.is_none()
-        && req.messages.iter().all(|message| {
-            message.role != "tool"
-                && message.tool_call_id.is_none()
-                && message.tool_calls.is_empty()
-                && match &message.content {
-                    ChatContent::Text(_) => true,
-                    ChatContent::Parts(parts) => parts
-                        .iter()
-                        .all(|part| matches!(part, ContentPart::Text { .. })),
-                    ChatContent::Null => false,
+use axum::http::HeaderMap;
+use relay_core::{
+    ChatContent, ChatReq, ClientIp, ContentPart, ModelCapability, ModelConfig, RelayError,
+};
+
+use crate::state::AppState;
+
+/// Extract explicit capability requirements from a validated request.
+/// Returns `None` when the request uses unverified/non-portable features (e.g. `top_k`).
+pub(super) fn required_capabilities(req: &ChatReq) -> Option<Vec<ModelCapability>> {
+    if req.top_k.is_some() {
+        return None;
+    }
+    let mut required = Vec::new();
+    let uses_tools = !req.tools.is_empty()
+        || req.tool_choice.is_some()
+        || req.parallel_tool_calls.is_some()
+        || req.messages.iter().any(|message| {
+            message.role == "tool"
+                || message.tool_call_id.is_some()
+                || !message.tool_calls.is_empty()
+        });
+    if uses_tools {
+        required.push(ModelCapability::Tools);
+    }
+    if req.response_format.is_some() {
+        required.push(ModelCapability::JsonSchema);
+    }
+    if req.reasoning_effort.is_some() {
+        required.push(ModelCapability::Reasoning);
+    }
+    for message in &req.messages {
+        match &message.content {
+            ChatContent::Null if message.role != "assistant" || message.tool_calls.is_empty() => {
+                return None;
+            }
+            ChatContent::Parts(parts)
+                if parts
+                    .iter()
+                    .any(|part| !matches!(part, ContentPart::Text { .. })) =>
+            {
+                if !required.contains(&ModelCapability::Vision) {
+                    required.push(ModelCapability::Vision);
                 }
-        })
+            }
+            _ => {}
+        }
+    }
+    Some(required)
+}
+
+/// True when the request requires zero extra capabilities beyond plain text.
+pub(super) fn supports_request(req: &ChatReq) -> bool {
+    required_capabilities(req).is_some_and(|caps| caps.is_empty())
 }
 
 /// Only known pre-response availability failures are eligible.
@@ -52,28 +83,45 @@ pub(super) fn retryable(error: &RelayError) -> bool {
         .is_some_and(|status| status == 429 || (500..=599).contains(&status))
 }
 
-/// Resolve explicitly approved alternatives under the current key scope.
+/// Resolve capability-compatible, key-scoped alternatives ordered availability-first
+/// (currently un-cooled models ahead of cooled ones, preserving priority order within each tier).
 pub(super) async fn candidates(
     st: &AppState,
     client: (&ClientIp, &HeaderMap),
     req: &ChatReq,
     original: &ModelConfig,
 ) -> Result<Vec<ModelConfig>, RelayError> {
-    if !original.is_free_fallback_candidate() || !supports_request(req) {
+    if !original.is_free_fallback_candidate() {
         return Ok(Vec::new());
     }
+    let Some(required) = required_capabilities(req) else {
+        return Ok(Vec::new());
+    };
     let (ip, headers) = client;
     let raw = AppState::extract_bearer(headers)
         .ok_or_else(|| RelayError::Unauthorized("missing bearer api key".into()))?;
     let key = st.ledger.verify_api_key(&raw, &original.id).await?;
     st.risk.check_key_ip_whitelist(ip, &key.allowed_ips)?;
-    let mut result = Vec::new();
-    let mut channels = std::collections::HashSet::from([original.channel_id.clone()]);
+
+    let mut available = Vec::new();
+    let mut cooling = Vec::new();
+    let mut tried_targets = HashSet::from([(
+        original.channel_id.clone(),
+        original.upstream_model.clone(),
+    )]);
+
     for id in &key.record.fallback_models {
         let Some(candidate) = st.router.find_model(id) else {
             continue;
         };
-        if !candidate.is_free_fallback_candidate() || channels.contains(&candidate.channel_id) {
+        if !candidate.is_free_fallback_candidate() || !candidate.supports_capabilities(&required) {
+            continue;
+        }
+        let target = (
+            candidate.channel_id.clone(),
+            candidate.upstream_model.clone(),
+        );
+        if tried_targets.contains(&target) {
             continue;
         }
         match st.ledger.verify_api_key(&raw, &candidate.id).await {
@@ -81,10 +129,15 @@ pub(super) async fn candidates(
             Err(RelayError::Unauthorized(_)) => continue,
             Err(error) => return Err(error),
         }
-        channels.insert(candidate.channel_id.clone());
-        result.push(candidate);
+        tried_targets.insert(target);
+        if st.router.is_model_available(&candidate) {
+            available.push(candidate);
+        } else {
+            cooling.push(candidate);
+        }
     }
-    Ok(result)
+    available.extend(cooling);
+    Ok(available)
 }
 
 #[cfg(test)]
@@ -116,25 +169,45 @@ mod tests {
     }
 
     #[test]
-    fn complex_requests_are_not_retried_as_plain_text() {
+    fn extracts_required_capabilities_accurately() {
         let base = json!({"model":"free:a","messages":[{"role":"user","content":"hello"}]});
         let req: ChatReq = serde_json::from_value(base.clone()).unwrap();
         assert!(supports_request(&req));
-        for (name, value) in [
-            (
-                "response_format",
-                json!({"type":"json_schema","json_schema":{"name":"test","schema":{"type":"object"},"strict":true}}),
-            ),
-            ("reasoning_effort", json!("high")),
-            ("tool_choice", json!("auto")),
-            ("parallel_tool_calls", json!(true)),
-        ] {
-            let mut body = base.clone();
-            body[name] = value;
-            let req: ChatReq = serde_json::from_value(body).unwrap();
-            assert!(!supports_request(&req), "{name}");
-        }
-        let req: ChatReq = serde_json::from_value(json!({"model":"free:a","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.invalid/a.png"}}]}]})).unwrap();
+        assert_eq!(required_capabilities(&req), Some(vec![]));
+
+        let mut schema_body = base.clone();
+        schema_body["response_format"] = json!({"type":"json_schema","json_schema":{"name":"test","schema":{"type":"object"},"strict":true}});
+        let req: ChatReq = serde_json::from_value(schema_body).unwrap();
         assert!(!supports_request(&req));
+        assert_eq!(required_capabilities(&req), Some(vec![ModelCapability::JsonSchema]));
+
+        let mut tools_body = base.clone();
+        tools_body["tools"] = json!([{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}]);
+        tools_body["tool_choice"] = json!("auto");
+        tools_body["parallel_tool_calls"] = json!(true);
+        let req: ChatReq = serde_json::from_value(tools_body).unwrap();
+        assert_eq!(required_capabilities(&req), Some(vec![ModelCapability::Tools]));
+
+        let mut combined = base.clone();
+        combined["tools"] = json!([{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}]);
+        combined["response_format"] = json!({"type":"json_schema","json_schema":{"name":"test","schema":{"type":"object"},"strict":true}});
+        let req: ChatReq = serde_json::from_value(combined).unwrap();
+        assert_eq!(
+            required_capabilities(&req),
+            Some(vec![ModelCapability::Tools, ModelCapability::JsonSchema])
+        );
+
+        let mut reasoning_body = base.clone();
+        reasoning_body["reasoning_effort"] = json!("high");
+        let req: ChatReq = serde_json::from_value(reasoning_body).unwrap();
+        assert_eq!(required_capabilities(&req), Some(vec![ModelCapability::Reasoning]));
+
+        let req: ChatReq = serde_json::from_value(json!({"model":"free:a","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.invalid/a.png"}}]}]})).unwrap();
+        assert_eq!(required_capabilities(&req), Some(vec![ModelCapability::Vision]));
+
+        let mut top_k_body = base;
+        top_k_body["top_k"] = json!(20);
+        let req: ChatReq = serde_json::from_value(top_k_body).unwrap();
+        assert_eq!(required_capabilities(&req), None);
     }
 }

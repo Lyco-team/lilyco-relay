@@ -343,6 +343,7 @@ mod tests {
             allow_free: true,
             billing_mode: relay_core::BillingMode::Token,
             unit_credits: 0,
+            capabilities: Vec::new(),
         }
     }
 

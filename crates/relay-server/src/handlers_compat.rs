@@ -221,6 +221,7 @@ async fn forward_multipart_endpoint(
             allow_free: false,
             billing_mode: relay_core::BillingMode::PerCall,
             unit_credits: 2,
+            capabilities: Vec::new(),
         });
     let verified = match st.ledger.verify_api_key(&raw_key, &model.id).await {
         Ok(k) => k,

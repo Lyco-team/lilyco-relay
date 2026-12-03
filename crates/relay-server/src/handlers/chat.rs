@@ -43,7 +43,8 @@ pub async fn api_list_models(State(st): State<AppState>) -> impl IntoResponse {
                 "output_per_m": m.output_per_m,
                 "allow_free": m.allow_free,
                 "billing_mode": m.billing_mode,
-                "unit_credits": m.unit_credits
+                "unit_credits": m.unit_credits,
+                "capabilities": m.capabilities
             })
         })
         .collect();
@@ -426,7 +427,8 @@ pub async fn api_get_model(
     Json(json!({
         "id": m.id, "object": "model", "owned_by": m.channel_id,
         "input_per_m": m.input_per_m, "output_per_m": m.output_per_m, "allow_free": m.allow_free,
-        "billing_mode": m.billing_mode, "unit_credits": m.unit_credits
+        "billing_mode": m.billing_mode, "unit_credits": m.unit_credits,
+        "capabilities": m.capabilities
     }))
     .into_response()
 }

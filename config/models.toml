@@ -203,6 +203,7 @@ upstream_model = "gemini-3.5-flash-lite"
 input_per_m = 0
 output_per_m = 0
 allow_free = true
+capabilities = ["tools", "json_schema"]
 
 [[models]]
 id = "free:gemini-3.1-flash-lite"
@@ -211,6 +212,7 @@ upstream_model = "gemini-3.1-flash-lite"
 input_per_m = 0
 output_per_m = 0
 allow_free = true
+capabilities = ["tools", "json_schema"]
 
 [[models]]
 id = "free:gemini-2.5-flash"
@@ -219,6 +221,7 @@ upstream_model = "gemini-2.5-flash"
 input_per_m = 0
 output_per_m = 0
 allow_free = true
+capabilities = ["tools", "json_schema", "vision"]
 
 # === Anthropic Claude 全系列 ===
 
@@ -305,6 +308,7 @@ upstream_model = "llama-3.3-70b-versatile"
 input_per_m = 0
 output_per_m = 0
 allow_free = true
+capabilities = ["tools", "json_schema"]
 
 [[models]]
 id = "free:cerebras-llama-3.3-70b"
@@ -313,6 +317,7 @@ upstream_model = "gpt-oss-120b"
 input_per_m = 0
 output_per_m = 0
 allow_free = true
+capabilities = ["tools", "json_schema"]
 
 [[models]]
 id = "free:cerebras-qwen-3.8-27b"
@@ -353,6 +358,7 @@ upstream_model = "gpt-4o-mini"
 input_per_m = 0
 output_per_m = 0
 allow_free = true
+capabilities = ["tools", "json_schema"]
 
 [[models]]
 id = "free:github-deepseek-r1"

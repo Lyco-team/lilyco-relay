@@ -1,13 +1,13 @@
 //! Operator-only private proxy bootstrap. The public portal is not used.
 //! Requires a dedicated directory and an independently configured model catalog.
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use crate::state::AppState;
-use relay_core::{GatewayConfig, KeyIssueReq, KeyScope, ModelsCatalog, RelayError};
+use relay_core::{GatewayConfig, KeyFallbackReq, KeyIssueReq, KeyScope, ModelsCatalog, RelayError};
 
 const ACCOUNT: &str = "private-gateway";
 
@@ -92,7 +92,13 @@ impl PrivateGateway {
                 ..Default::default()
             },
         };
-        let (secret, _) = ledger.issue_key(ACCOUNT, &req).await?;
+        let (secret, record) = ledger.issue_key(ACCOUNT, &req).await?;
+        if self.models.len() > 1 {
+            let models: Vec<String> = self.models.iter().take(4).cloned().collect();
+            ledger
+                .set_key_fallback(ACCOUNT, &record.id, &KeyFallbackReq { models })
+                .await?;
+        }
         write_secret(&self.root.join("api-key"), &secret)?;
         Ok(())
     }
@@ -105,7 +111,8 @@ impl PrivateGateway {
 }
 
 fn verify_catalog(catalog: &ModelsCatalog) -> Result<Vec<String>, RelayError> {
-    let mut ids = BTreeSet::new();
+    let mut seen = HashSet::new();
+    let mut ordered = Vec::new();
     if catalog.models.is_empty() {
         return Err(config_error(
             "private catalog requires an independently configured model",
@@ -115,7 +122,7 @@ fn verify_catalog(catalog: &ModelsCatalog) -> Result<Vec<String>, RelayError> {
         if !model.is_free_fallback_candidate()
             || model.id.contains(',')
             || model.id.trim() != model.id
-            || !ids.insert(model.id.clone())
+            || !seen.insert(model.id.clone())
         {
             return Err(config_error(
                 "private catalog must contain unique, explicitly zero-rated free token models",
@@ -132,8 +139,9 @@ fn verify_catalog(catalog: &ModelsCatalog) -> Result<Vec<String>, RelayError> {
                 channel.id
             )));
         }
+        ordered.push(model.id.clone());
     }
-    Ok(ids.into_iter().collect())
+    Ok(ordered)
 }
 
 fn regular_file(root: &Path, name: &str) -> Result<PathBuf, RelayError> {
