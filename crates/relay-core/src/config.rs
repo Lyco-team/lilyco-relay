@@ -231,5 +231,17 @@ mod tests {
         let lyria = catalog.find_model("lyria-002").expect("lyria model exists");
         assert_eq!(lyria.billing_mode, BillingMode::PerCall);
         assert_eq!(lyria.compute_fixed_cost(1), 15);
+        let decision = catalog
+            .find_model("gemini-decision-1")
+            .expect("gemini-decision-1 exists");
+        assert_eq!(decision.channel_id, "gemini-aistudio");
+        assert_eq!(decision.upstream_model, "gemini-decision-1");
+        assert_eq!((decision.input_per_m, decision.output_per_m, decision.allow_free), (5, 0, false));
+        let free_decision = catalog
+            .find_model("free:gemini-decision-1")
+            .expect("free:gemini-decision-1 exists");
+        assert_eq!(free_decision.channel_id, "gemini-aistudio-free");
+        assert_eq!(free_decision.upstream_model, "gemini-decision-1");
+        assert_eq!((free_decision.input_per_m, free_decision.output_per_m, free_decision.allow_free), (0, 0, true));
     }
 }

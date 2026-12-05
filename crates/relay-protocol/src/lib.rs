@@ -30,3 +30,6 @@ pub use cc_switch_vendor::{
 pub use cc_switch_vendor::GeminiChatShape;
 
 pub use cc_switch_vendor::{GeminiChatRepair, GeminiChatReplay};
+
+mod gemini_decisions;
+pub use gemini_decisions::{DecisionQuestion, DecisionQuestionKind, GeminiDecisionsReq};

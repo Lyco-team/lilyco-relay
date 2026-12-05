@@ -91,6 +91,7 @@ fn proxy_routes() -> Router<AppState> {
         .route("/v1/messages", post(handlers::api_anthropic_messages))
         .route("/v1/messages/count_tokens", post(handlers_compat::api_anthropic_count_tokens))
         .route("/v1beta/models/{*model_action}", post(handlers::api_gemini_v1beta))
+        .route("/v1beta/decisions", post(handlers::api_gemini_decisions))
         .route("/v1/embeddings", post(handlers::api_embeddings))
         .route("/v1/moderations", post(handlers_compat::api_openai_moderations))
         .route("/v1/images/generations", post(handlers::api_images))

@@ -18,11 +18,21 @@ use serde_json::{Value, json};
 use crate::ledger::LiveChannel;
 use crate::vertex_auth::VertexAuth;
 
+/// Check whether a provider/base_url pair can speak native Google AI Studio REST protocol.
+pub fn is_gemini_endpoint(provider: &str, base_url: &str) -> bool {
+    provider == "gemini_openai"
+        || provider == "gemini_native"
+        || base_url.contains("generativelanguage.googleapis.com")
+}
+
 /// Check whether a channel can speak native Google AI Studio REST protocol.
 pub fn is_gemini_channel(ch: &LiveChannel) -> bool {
-    ch.provider == "gemini_openai"
-        || ch.provider == "gemini_native"
-        || ch.base_url.contains("generativelanguage.googleapis.com")
+    is_gemini_endpoint(&ch.provider, &ch.base_url)
+}
+
+/// Derive native Gemini Decisions endpoint (`.../v1beta/decisions`).
+pub fn decisions_url(base_url: &str) -> String {
+    format!("{}/decisions", native_v1beta_root(base_url))
 }
 
 /// Derive native `.../v1beta` root URL from an OpenAI-compat or native Gemini base URL.
@@ -565,6 +575,10 @@ mod tests {
         assert_eq!(
             native_v1beta_root("https://generativelanguage.googleapis.com/v1beta/"),
             "https://generativelanguage.googleapis.com/v1beta"
+        );
+        assert_eq!(
+            decisions_url("https://generativelanguage.googleapis.com/v1beta/openai"),
+            "https://generativelanguage.googleapis.com/v1beta/decisions"
         );
     }
 

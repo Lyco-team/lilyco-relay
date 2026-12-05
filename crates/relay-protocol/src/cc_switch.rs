@@ -111,19 +111,33 @@ pub fn parse_usage(body: &Value) -> Option<UsageCounts> {
     if let Some(usage) = body.get("usage") {
         let mut input = usage
             .get("prompt_tokens")
-            .or_else(|| usage.get("input_tokens"))?
-            .as_u64()?;
+            .or_else(|| usage.get("input_tokens"))
+            .and_then(Value::as_u64)
+            .or_else(|| usage.get("total_input_tokens").and_then(gemini_token_count))?;
         let cache_read = openai_cache_read_tokens(usage);
         let cache_write = openai_cache_write_tokens(usage);
         if body["type"] == "message" {
             input = input.checked_add(cache_read)?.checked_add(cache_write)?;
         }
+        let output = usage
+            .get("completion_tokens")
+            .or_else(|| usage.get("output_tokens"))
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                usage
+                    .get("total_output_tokens")
+                    .and_then(gemini_token_count)
+            })
+            .or_else(|| {
+                usage
+                    .get("total_input_tokens")
+                    .and_then(gemini_token_count)
+                    .and_then(|_| usage.get("total_tokens").and_then(gemini_token_count))
+                    .and_then(|total| total.checked_sub(input))
+            })?;
         return Some(UsageCounts {
             input,
-            output: usage
-                .get("completion_tokens")
-                .or_else(|| usage.get("output_tokens"))?
-                .as_u64()?,
+            output,
             cache_read,
             cache_write,
         });
@@ -183,6 +197,26 @@ mod tests {
         let u = parse_usage(&v).unwrap();
         assert_eq!((u.input, u.output, u.cache_read), (100, 35, 30));
         assert!(parse_usage(&json!({"usage":{"prompt_tokens":100}})).is_none());
+    }
+
+    #[test]
+    fn extracts_gemini_decisions_zero_output_usage() {
+        let v = json!({
+            "answers": { "angry": { "type": "noul", "noul": 0.91, "confidence": 0.91 } },
+            "usage": { "total_tokens": 208, "total_input_tokens": 208, "total_output_tokens": 0 }
+        });
+        let u = parse_usage(&v).unwrap();
+        assert_eq!((u.input, u.output, u.cache_read, u.cache_write), (208, 0, 0, 0));
+        assert_eq!(u.billing_usage().prompt_tokens, 208);
+        assert_eq!(u.billing_usage().completion_tokens, 0);
+
+        let fallback_total = json!({
+            "usage": { "total_tokens": 424, "total_input_tokens": 424 }
+        });
+        let u2 = parse_usage(&fallback_total).unwrap();
+        assert_eq!((u2.input, u2.output), (424, 0));
+
+        assert!(parse_usage(&json!({"usage": {"total_input_tokens": 424}})).is_none());
     }
 }
 

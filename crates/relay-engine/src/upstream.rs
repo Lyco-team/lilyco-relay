@@ -1,5 +1,5 @@
 use std::sync::{Arc, OnceLock};
-use relay_protocol::{GeminiChatReplay, GeminiSignatureStore, ReplayPrincipal, ReplayRoute, ReplayScope, SignatureLimits};
+use relay_protocol::{GeminiChatReplay, GeminiDecisionsReq, GeminiSignatureStore, ReplayPrincipal, ReplayRoute, ReplayScope, SignatureLimits};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
@@ -1254,6 +1254,115 @@ impl UpstreamRouter {
             }
         }
         Err(last_err.unwrap_or_else(|| RelayError::UpstreamFailed("no live gemini channel available".into())))
+    }
+
+    async fn send_gemini_decisions(
+        &self,
+        channel: (&str, &str, &str),
+        upstream_model: &str,
+        req: &GeminiDecisionsReq,
+    ) -> Result<serde_json::Value, RelayError> {
+        let (channel_id, base_url, api_key) = channel;
+        let payload = req.to_upstream_payload(upstream_model)?;
+        let url = gemini_adapter::decisions_url(base_url);
+        let resp = self
+            .client
+            .post(&url)
+            .header("x-goog-api-key", api_key)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|_| {
+                self.trip_cooldown(channel_id, 30);
+                RelayError::UpstreamFailed(format!("upstream {channel_id} timeout"))
+            })?;
+        let status = resp.status();
+        if status.is_success() {
+            return resp
+                .json::<serde_json::Value>()
+                .await
+                .map_err(|_| RelayError::UpstreamFailed("invalid gemini decisions json".into()));
+        }
+        let code = status.as_u16();
+        if code == 429 {
+            return Err(self.rate_limit_error(
+                (channel_id, upstream_model),
+                resp.headers(),
+                DEFAULT_RATE_LIMIT_COOLDOWN_SECS,
+            ));
+        }
+        if matches!(code, 401..=403) || status.is_server_error() {
+            self.trip_cooldown(channel_id, 30);
+        }
+        Err(RelayError::UpstreamFailed(format!(
+            "upstream {channel_id} HTTP {code}"
+        )))
+    }
+
+    /// Passthrough native Google Gemini Decisions API (`POST /v1beta/decisions`) with pool rotation,
+    /// free-alias channel pinning, and model-scoped HTTP 429 cooldown passthrough.
+    pub async fn call_gemini_decisions_with_pool(
+        &self,
+        model: &ModelConfig,
+        req: &GeminiDecisionsReq,
+        pool: &[LiveChannel],
+    ) -> Result<serde_json::Value, RelayError> {
+        let mut last_err: Option<RelayError> = None;
+        let mut cooled_err: Option<RelayError> = None;
+        let pinned = model.id.starts_with("free:");
+        let mut owner_present = false;
+        for ch in pool.iter().filter(|c| gemini_adapter::is_gemini_channel(c)) {
+            if pinned && ch.id != model.channel_id {
+                continue;
+            }
+            owner_present |= ch.id == model.channel_id;
+            let effective = apply_channel_mapping(ch, model);
+            let upstream_model = gemini_adapter::clean_model_id(&effective.upstream_model);
+            if self.is_model_cooled(&ch.id, &upstream_model) {
+                cooled_err.get_or_insert_with(|| self.model_cooling_error(&ch.id, &upstream_model));
+                continue;
+            }
+            if !self.try_consume_channel_quota(ch) {
+                continue;
+            }
+            match self
+                .send_gemini_decisions(
+                    (&ch.id, &ch.base_url, ch.api_key.expose_secret()),
+                    &upstream_model,
+                    req,
+                )
+                .await
+            {
+                Ok(val) => return Ok(val),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if pinned && owner_present {
+            return Err(last_err.or(cooled_err).unwrap_or_else(|| {
+                RelayError::UpstreamFailed(
+                    "free model channel cooling down or quota unavailable".into(),
+                )
+            }));
+        }
+        if let Some(ch) = self.catalog.find_channel(&model.channel_id)
+            && gemini_adapter::is_gemini_endpoint(&ch.provider, &ch.base_url)
+            && let Ok(key) = std::env::var(&ch.api_key_env)
+            && !key.trim().is_empty()
+        {
+            let upstream_model = gemini_adapter::clean_model_id(&model.upstream_model);
+            if self.is_model_cooled(&ch.id, &upstream_model) {
+                return Err(last_err
+                    .or(cooled_err)
+                    .unwrap_or_else(|| self.model_cooling_error(&ch.id, &upstream_model)));
+            }
+            return self
+                .send_gemini_decisions((&ch.id, &ch.base_url, key.trim()), &upstream_model, req)
+                .await
+                .map_err(|e| last_err.or(cooled_err).unwrap_or(e));
+        }
+        Err(last_err.or(cooled_err).unwrap_or_else(|| {
+            RelayError::UpstreamFailed("no live gemini channel available".into())
+        }))
     }
 
     /// Passthrough raw binary/multipart payload (e.g. Whisper audio/transcriptions, images/edits) across live pool.
