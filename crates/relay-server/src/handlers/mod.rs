@@ -67,6 +67,15 @@ pub(crate) fn client_ip_from(state: &AppState, peer: SocketAddr, headers: &Heade
 }
 
 
+/// Count a failed request against the per-IP brute-force budget ONLY when the
+/// key really was rejected. Storage/busy errors must never lock out an IP.
+pub(crate) fn record_auth_fail_if_unauthorized(state: &AppState, ip: &ClientIp, err: &RelayError) {
+    if matches!(err, RelayError::Unauthorized(_)) {
+        state.risk.record_auth_failure(ip);
+    }
+}
+
+
 pub(crate) async fn resolve_portal_user(st: &AppState, headers: &HeaderMap) -> Result<String, RelayError> {
     let tok = AppState::extract_bearer(headers)
         .ok_or_else(|| RelayError::Unauthorized("missing portal token".into()))?;

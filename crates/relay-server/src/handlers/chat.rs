@@ -78,7 +78,7 @@ where
     let verified = match st.ledger.verify_api_key(&raw_key, &model.id).await {
         Ok(k) => k,
         Err(e) => {
-            st.risk.record_auth_failure(ip);
+            super::record_auth_fail_if_unauthorized(st, ip, &e);
             return Err(e);
         }
     };
@@ -180,7 +180,7 @@ async fn reserve_chat_pipeline(
     let verified = match st.ledger.verify_api_key(&raw_key, &model.id).await {
         Ok(k) => k,
         Err(e) => {
-            st.risk.record_auth_failure(ip);
+            super::record_auth_fail_if_unauthorized(st, ip, &e);
             return Err(e);
         }
     };
@@ -534,7 +534,7 @@ pub async fn api_openai_responses(
     let verified = match st.ledger.verify_api_key(&raw_key, &model.id).await {
         Ok(k) => k,
         Err(e) => {
-            st.risk.record_auth_failure(&ip);
+            super::record_auth_fail_if_unauthorized(&st, &ip, &e);
             return st.err_response(&headers, e);
         }
     };
@@ -652,7 +652,7 @@ pub async fn api_gemini_v1beta(
     let verified = match st.ledger.verify_api_key(&raw_key, &model.id).await {
         Ok(k) => k,
         Err(e) => {
-            st.risk.record_auth_failure(&ip);
+            super::record_auth_fail_if_unauthorized(&st, &ip, &e);
             return st.err_response(&headers, e);
         }
     };

@@ -11,6 +11,7 @@ use crate::query;
 
 impl RelayLedger {
     pub async fn create_redemptions(&self, req: &RedemptionCreateReq) -> Result<Vec<String>, RelayError> {
+        let conn = self.conn()?;
         let count = req.count.clamp(1, 100);
         let wtype = if req.wallet_type == "bonus" { "bonus" } else { "paid" };
         let prefix = if req.prefix.trim().is_empty() { "L42" } else { req.prefix.trim() };
@@ -19,7 +20,7 @@ impl RelayLedger {
         for i in 0..count {
             let hash = sha256_b64(&format!("rdm:{prefix}:{ts}:{i}:{}", req.credits));
             let code = format!("{}-{}", prefix.to_ascii_uppercase(), hash[..12].to_ascii_uppercase());
-            self.conn
+            conn
                 .execute(
                     "INSERT OR IGNORE INTO relay_redemptions (code, credits, wallet_type, used_by, created_unix) VALUES (?1, ?2, ?3, '', ?4)",
                     (code.as_str(), req.credits as i64, wtype, ts),
@@ -32,10 +33,10 @@ impl RelayLedger {
     }
 
     pub async fn redeem_code(&self, username: &str, code: &str) -> Result<(u64, String), RelayError> {
+        let conn = self.conn()?;
         let u = username.trim().to_ascii_lowercase();
         let c = code.trim().to_ascii_uppercase();
-        let mut rows = self
-            .conn
+        let mut rows = conn
             .query(
                 "SELECT credits, wallet_type, used_by FROM relay_redemptions WHERE code = ?1",
                 [c.as_str()],
@@ -50,7 +51,7 @@ impl RelayLedger {
         }
         let credits = col_u64(&row, 0);
         let wtype = col_str(&row, 1);
-        self.conn
+        conn
             .execute(
                 "UPDATE relay_redemptions SET used_by = ?1 WHERE code = ?2 AND used_by = ''",
                 (u.as_str(), c.as_str()),
@@ -59,17 +60,17 @@ impl RelayLedger {
             .map_err(map_db)?;
         let col = if wtype == "bonus" { "bonus_credits" } else { "paid_credits" };
         let sql = format!("UPDATE relay_users SET {col} = {col} + ?1 WHERE username = ?2");
-        self.conn.execute(&sql, (credits as i64, u.as_str())).await.map_err(map_db)?;
+        conn.execute(&sql, (credits as i64, u.as_str())).await.map_err(map_db)?;
         Ok((credits, wtype))
     }
 
 
     /// Resolve RBAC policy for a user (`guest` / `user` / `vip` / `admin`).
     pub async fn get_user_policy(&self, username: &str) -> Result<UserRolePolicy, RelayError> {
+        let conn = self.conn()?;
         let u = username.trim().to_ascii_lowercase();
         let q = query::sql_get_user_role();
-        let mut rows = self
-            .conn
+        let mut rows = conn
             .query(&q, [u.as_str()])
             .await
             .map_err(map_db)?;
@@ -99,6 +100,7 @@ impl RelayLedger {
 
     /// Admin RBAC role assignment (`user` | `vip` | `admin`, VIP discount %, ban toggle).
     pub async fn set_user_role(&self, req: &AdminRoleUpdateReq) -> Result<UserRolePolicy, RelayError> {
+        let conn = self.conn()?;
         let u = req.username.trim().to_ascii_lowercase();
         if u.is_empty() {
             return Err(RelayError::InvalidInput("empty username".into()));
@@ -107,7 +109,7 @@ impl RelayLedger {
         let banned = req.banned.unwrap_or(false);
         let now = now_unix();
         let q = query::sql_upsert_user_role();
-        self.conn
+        conn
             .execute(
                 &q,
                 (u.as_str(), req.role.as_str(), i64::from(discount), if banned { 1i64 } else { 0i64 }, now),
@@ -119,8 +121,8 @@ impl RelayLedger {
 
     /// Admin list users with RBAC policy and dual-wallet balances.
     pub async fn list_users(&self, limit: i64) -> Result<Vec<AdminUserSummary>, RelayError> {
-        let mut rows = self
-            .conn
+        let conn = self.conn()?;
+        let mut rows = conn
             .query(
                 "SELECT u.username, u.paid_credits, u.bonus_credits,
                         COALESCE(r.role, ''), COALESCE(r.discount_pct, -1), COALESCE(r.banned, 0)
@@ -156,10 +158,11 @@ impl RelayLedger {
 
     /// Grant default new-user trial card (Proxy 1h / 100MB high-speed traffic) once per user.
     pub async fn ensure_new_user_trial_cards(&self, username: &str) -> Result<(), RelayError> {
+        let conn = self.conn()?;
         let u = username.trim().to_ascii_lowercase();
         let card_id = format!("trial_proxy_{u}");
         let now = now_unix();
-        self.conn
+        conn
             .execute(
                 "INSERT OR IGNORE INTO relay_trial_cards
                  (id, username, card_type, title, spec, duration_secs, expires_unix, created_unix)
@@ -172,10 +175,11 @@ impl RelayLedger {
     }
 
     pub async fn list_trial_cards(&self, username: &str) -> Result<Vec<TrialCardItem>, RelayError> {
+        let conn = self.conn()?;
         self.ensure_new_user_trial_cards(username).await?;
         let u = username.trim().to_ascii_lowercase();
         let q = query::sql_list_trial_cards();
-        let mut rows = self.conn.query(&q, [u.as_str()]).await.map_err(map_db)?;
+        let mut rows = conn.query(&q, [u.as_str()]).await.map_err(map_db)?;
         let mut out = Vec::new();
         while let Some(row) = rows.next().await.map_err(map_db)? {
             out.push(TrialCardItem {
@@ -189,9 +193,9 @@ impl RelayLedger {
     }
 
     pub async fn activate_trial_card(&self, username: &str, card_id: &str) -> Result<i64, RelayError> {
+        let conn = self.conn()?;
         let u = username.trim().to_ascii_lowercase();
-        let mut rows = self
-            .conn
+        let mut rows = conn
             .query(
                 "SELECT duration_secs, expires_unix FROM relay_trial_cards WHERE id = ?1 AND username = ?2",
                 (card_id, u.as_str()),
@@ -210,13 +214,14 @@ impl RelayLedger {
         }
         let exp = now_unix() + dur;
         let q = query::sql_update_trial_expiry();
-        self.conn.execute(&q, (exp, card_id, u.as_str())).await.map_err(map_db)?;
+        conn.execute(&q, (exp, card_id, u.as_str())).await.map_err(map_db)?;
         Ok(exp)
     }
 
 
     /// Persist a live admin model pricing override (takes effect immediately without restart).
     pub async fn upsert_model_pricing(&self, ov: &ModelPricingOverride) -> Result<(), RelayError> {
+        let conn = self.conn()?;
         let mid = ov.model_id.trim();
         if mid.is_empty() {
             return Err(RelayError::InvalidInput("model_id required".into()));
@@ -226,7 +231,7 @@ impl RelayLedger {
             BillingMode::PerCall => "per_call",
             BillingMode::PerSecond => "per_second",
         };
-        self.conn
+        conn
             .execute(
                 "INSERT INTO relay_model_pricing (model_id, billing_mode, input_per_m, output_per_m, unit_credits, allow_free, updated_unix)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -250,7 +255,8 @@ impl RelayLedger {
     }
 
     pub async fn delete_model_pricing(&self, model_id: &str) -> Result<(), RelayError> {
-        self.conn
+        let conn = self.conn()?;
+        conn
             .execute("DELETE FROM relay_model_pricing WHERE model_id = ?1", [model_id.trim()])
             .await
             .map_err(map_db)?;
@@ -258,8 +264,8 @@ impl RelayLedger {
     }
 
     pub async fn list_model_pricing(&self) -> Result<Vec<ModelPricingOverride>, RelayError> {
-        let mut rows = self
-            .conn
+        let conn = self.conn()?;
+        let mut rows = conn
             .query(
                 "SELECT model_id, billing_mode, input_per_m, output_per_m, unit_credits, allow_free FROM relay_model_pricing",
                 (),
@@ -294,11 +300,12 @@ impl RelayLedger {
         credits_charged: u64,
         result_json: &str,
     ) -> Result<AsyncTaskRecord, RelayError> {
+        let conn = self.conn()?;
         let ts = now_unix();
         let seed = format!("task:{}:{}:{}:{ts}", meta.username, meta.model, meta.provider_op);
         let id = format!("task_{}", &sha256_b64(&seed)[..16]);
         let status = if meta.task_type == "video" { "queued" } else { "succeeded" };
-        self.conn
+        conn
             .execute(
                 "INSERT INTO relay_async_tasks (id, username, task_type, model, provider_op, status, credits_charged, result_json, created_unix, updated_unix)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
@@ -335,7 +342,8 @@ impl RelayLedger {
         status: &str,
         result_json: &str,
     ) -> Result<(), RelayError> {
-        self.conn
+        let conn = self.conn()?;
+        conn
             .execute(
                 "UPDATE relay_async_tasks SET status = ?1, result_json = ?2, updated_unix = ?3 WHERE provider_op = ?4",
                 (status, result_json, now_unix(), provider_op.trim()),
@@ -350,11 +358,12 @@ impl RelayLedger {
         username: Option<&str>,
         limit: i64,
     ) -> Result<Vec<AsyncTaskRecord>, RelayError> {
+        let conn = self.conn()?;
         let lim = limit.clamp(1, 100);
         let mut rows = match username {
             Some(u) => {
                 let low = u.trim().to_ascii_lowercase();
-                self.conn
+                conn
                     .query(
                         "SELECT id, status, username, task_type, model, provider_op, credits_charged, result_json, created_unix, updated_unix
                          FROM relay_async_tasks WHERE username = ?1 ORDER BY created_unix DESC LIMIT ?2",
@@ -363,8 +372,7 @@ impl RelayLedger {
                     .await
                     .map_err(map_db)?
             }
-            None => self
-                .conn
+            None => conn
                 .query(
                     "SELECT id, status, username, task_type, model, provider_op, credits_charged, result_json, created_unix, updated_unix
                      FROM relay_async_tasks ORDER BY created_unix DESC LIMIT ?1",
@@ -396,8 +404,8 @@ impl RelayLedger {
     }
 
     pub async fn get_async_task(&self, id: &str) -> Result<AsyncTaskRecord, RelayError> {
-        let mut rows = self
-            .conn
+        let conn = self.conn()?;
+        let mut rows = conn
             .query(
                 "SELECT id, status, username, task_type, model, provider_op, credits_charged, result_json, created_unix, updated_unix
                  FROM relay_async_tasks WHERE id = ?1",
@@ -430,8 +438,8 @@ impl RelayLedger {
 
 
     pub async fn list_redemptions(&self, limit: i64) -> Result<Vec<RedemptionRecord>, RelayError> {
-        let mut rows = self
-            .conn
+        let conn = self.conn()?;
+        let mut rows = conn
             .query(
                 "SELECT code, credits, wallet_type, used_by FROM relay_redemptions ORDER BY created_unix DESC LIMIT ?1",
                 [limit.clamp(1, 200)],
@@ -451,8 +459,9 @@ impl RelayLedger {
     }
 
     pub async fn delete_redemption(&self, code: &str) -> Result<(), RelayError> {
+        let conn = self.conn()?;
         let c = code.trim().to_ascii_uppercase();
-        self.conn
+        conn
             .execute("DELETE FROM relay_redemptions WHERE code = ?1 AND used_by = ''", [c.as_str()])
             .await
             .map_err(map_db)?;
@@ -460,8 +469,8 @@ impl RelayLedger {
     }
 
     pub async fn get_options(&self) -> Result<HashMap<String, String>, RelayError> {
-        let mut rows = self
-            .conn
+        let conn = self.conn()?;
+        let mut rows = conn
             .query("SELECT opt_key, opt_val FROM relay_options", ())
             .await
             .map_err(map_db)?;
@@ -473,11 +482,12 @@ impl RelayLedger {
     }
 
     pub async fn set_option(&self, key: &str, value: &str) -> Result<(), RelayError> {
+        let conn = self.conn()?;
         let k = key.trim();
         if k.is_empty() || k.len() > 64 {
             return Err(RelayError::InvalidInput("option key must be 1..64 chars".into()));
         }
-        self.conn
+        conn
             .execute(
                 "INSERT INTO relay_options (opt_key, opt_val, updated_unix) VALUES (?1, ?2, ?3)
                  ON CONFLICT(opt_key) DO UPDATE SET opt_val=excluded.opt_val, updated_unix=excluded.updated_unix",

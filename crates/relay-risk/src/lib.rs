@@ -188,10 +188,13 @@ impl RiskEngine {
         }
     }
 
+    /// Lifting a block must also clear the failure window, otherwise the stale
+    /// queue re-locks the IP on the very next rejected request.
     pub fn unblock_ip(&self, ip: &ClientIp) {
         if let Ok(mut guard) = self.ip_tables.lock() {
             guard.static_blocked.remove(ip.as_str());
             guard.locked_until.remove(ip.as_str());
+            guard.auth_fails.remove(ip.as_str());
         }
     }
 

@@ -127,10 +127,11 @@ impl Group {
 
 impl RelayLedger {
     async fn usage_groups(&self, owner: Option<&str>, since: i64, group: Group) -> Result<Vec<UsageGroup>, RelayError> {
+        let conn = self.conn()?;
         let (label, suffix)=group.sql();
         // Fixed, internal group expressions only; user scope and time are bound parameters.
         let sql=format!("SELECT {label}, {AGG}{FROM}{suffix}");
-        let mut rows=self.conn.query(sql,(owner,since)).await.map_err(map_db)?;
+        let mut rows=conn.query(sql,(owner,since)).await.map_err(map_db)?;
         let mut result=Vec::new();
         while let Some(row)=rows.next().await.map_err(map_db)? {
             result.push(UsageGroup {
@@ -147,6 +148,7 @@ impl RelayLedger {
 
     /// Scope is determined exclusively by authenticated server handlers.
     pub async fn usage_analytics(&self, owner: Option<&str>, days: u32) -> Result<Value,RelayError> {
+        let conn = self.conn()?;
         let owner=owner.map(|s|s.trim().to_ascii_lowercase());
         let scope=owner.as_deref();
         let days=days.clamp(1,90);
@@ -157,7 +159,7 @@ impl RelayLedger {
         let models=self.usage_groups(scope,since,Group::Model).await?;
         let providers=self.usage_groups(scope,since,Group::Provider).await?;
         let channels=if scope.is_none() { self.usage_groups(scope,since,Group::Channel).await? } else { Vec::new() };
-        let mut rows=self.conn.query(format!("SELECT l.id,l.model,l.created_unix,l.prompt_tokens,l.completion_tokens,l.credits_charged,m.outcome,m.provider,m.cache_read,m.cache_write,m.latency_ms,m.first_token_ms,m.reported_usage{FROM} ORDER BY l.created_unix DESC,l.id DESC LIMIT 100"),(scope,since)).await.map_err(map_db)?;
+        let mut rows=conn.query(format!("SELECT l.id,l.model,l.created_unix,l.prompt_tokens,l.completion_tokens,l.credits_charged,m.outcome,m.provider,m.cache_read,m.cache_write,m.latency_ms,m.first_token_ms,m.reported_usage{FROM} ORDER BY l.created_unix DESC,l.id DESC LIMIT 100"),(scope,since)).await.map_err(map_db)?;
         let mut logs=Vec::new();
         while let Some(row)=rows.next().await.map_err(map_db)? {
             logs.push(json!({"id":col_str(&row,0),"model":col_str(&row,1),"created_at":col_u64(&row,2),
@@ -173,8 +175,9 @@ impl RelayLedger {
 
     /// This data must only be returned from an independently admin-authenticated route.
     pub async fn admin_usage_cost(&self,days:u32)->Result<Value,RelayError>{
+        let conn = self.conn()?;
         let since=(now_unix()/86400-i64::from(days.clamp(1,90))+1)*86400;
-        let mut rows=self.conn.query("SELECT COUNT(*), COUNT(m.cost_usd_micros), SUM(m.cost_usd_micros),
+        let mut rows=conn.query("SELECT COUNT(*), COUNT(m.cost_usd_micros), SUM(m.cost_usd_micros),
             COALESCE(SUM(l.credits_charged),0) FROM relay_usage_logs l LEFT JOIN relay_request_metrics m ON l.id=m.id WHERE l.created_unix>=?1",[since]).await.map_err(map_db)?;
         let row=rows.next().await.map_err(map_db)?.ok_or_else(||RelayError::Storage("cost aggregate unavailable".into()))?;
         Ok(json!({"ok":true,"requests":col_u64(&row,0),"cost_reported_requests":col_u64(&row,1),
@@ -191,8 +194,8 @@ mod tests {
     async fn analytics_preserves_unknowns_and_owner_scope() {
         let db=RelayLedger::open(":memory:").await.unwrap();
         let now=now_unix();
-        db.conn.execute("INSERT INTO relay_usage_logs(id,username,key_id,model,prompt_tokens,completion_tokens,credits_charged,status,created_unix) VALUES ('fixture-a','alice','fixture','model-a',100,200,3,'settled',?1),('fixture-b','bob','fixture','model-b',30,40,4,'settled',?1)",[now]).await.unwrap();
-        db.conn.execute("INSERT INTO relay_request_metrics(id,provider,channel_id,outcome,latency_ms,first_token_ms,cache_read,cache_write,cost_usd_micros,reported_usage) VALUES ('fixture-a','openrouter','fixture-channel','success',2100,100,25,0,4200,1)",()).await.unwrap();
+        db.conn().unwrap().execute("INSERT INTO relay_usage_logs(id,username,key_id,model,prompt_tokens,completion_tokens,credits_charged,status,created_unix) VALUES ('fixture-a','alice','fixture','model-a',100,200,3,'settled',?1),('fixture-b','bob','fixture','model-b',30,40,4,'settled',?1)",[now]).await.unwrap();
+        db.conn().unwrap().execute("INSERT INTO relay_request_metrics(id,provider,channel_id,outcome,latency_ms,first_token_ms,cache_read,cache_write,cost_usd_micros,reported_usage) VALUES ('fixture-a','openrouter','fixture-channel','success',2100,100,25,0,4200,1)",()).await.unwrap();
         let own=db.usage_analytics(Some("alice"),30).await.unwrap();
         assert_eq!(own["summary"]["requests"],1);
         assert_eq!(own["summary"]["cache_read"],25);

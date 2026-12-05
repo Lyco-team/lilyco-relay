@@ -5,6 +5,7 @@ use super::{ChannelMeta, ChannelRecord, LiveChannel, RelayLedger, col_str, col_u
 
 impl RelayLedger {
     pub async fn upsert_channel(&self, req: &ChannelUpsertReq) -> Result<(), RelayError> {
+        let conn = self.conn()?;
         let id = req.id.trim();
         if id.is_empty() || req.endpoint.base_url.trim().is_empty() {
             return Err(RelayError::InvalidInput("channel id and base_url required".into()));
@@ -14,7 +15,7 @@ impl RelayLedger {
         let mapping_json = serde_json::to_string(&req.endpoint.policy.model_mapping)
             .unwrap_or_else(|_| "{}".to_string());
         let daily_limit = req.endpoint.policy.daily_limit as i64;
-        self.conn
+        conn
             .execute(
                 "INSERT INTO relay_channels (id, name, provider, base_url, api_key, models, priority, weight, enabled, latency_ms, created_unix, model_mapping, daily_limit)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12)
@@ -44,8 +45,8 @@ impl RelayLedger {
     }
 
     pub async fn list_channels(&self) -> Result<Vec<ChannelRecord>, RelayError> {
-        let mut rows = self
-            .conn
+        let conn = self.conn()?;
+        let mut rows = conn
             .query(
                 "SELECT id, name, provider, base_url, models, priority, enabled, COALESCE(model_mapping, '{}'), COALESCE(daily_limit, 0) FROM relay_channels ORDER BY priority DESC, id ASC",
                 (),
@@ -79,7 +80,8 @@ impl RelayLedger {
     }
 
     pub async fn delete_channel(&self, id: &str) -> Result<(), RelayError> {
-        self.conn
+        let conn = self.conn()?;
+        conn
             .execute("DELETE FROM relay_channels WHERE id = ?1", [id.trim()])
             .await
             .map_err(map_db)?;
@@ -99,8 +101,8 @@ impl RelayLedger {
         model_id: &str,
         owner_channel_id: &str,
     ) -> Result<Vec<LiveChannel>, RelayError> {
-        let mut rows = self
-            .conn
+        let conn = self.conn()?;
+        let mut rows = conn
             .query(
                 "SELECT id, provider, base_url, api_key, models, COALESCE(model_mapping, '{}'), COALESCE(daily_limit, 0) FROM relay_channels WHERE enabled = 1 ORDER BY priority DESC, weight DESC",
                 (),
@@ -151,8 +153,8 @@ impl RelayLedger {
 
     /// Fetch a single live channel by id for probing & balance check.
     pub async fn get_live_channel(&self, id: &str) -> Result<LiveChannel, RelayError> {
-        let mut rows = self
-            .conn
+        let conn = self.conn()?;
+        let mut rows = conn
             .query(
                 "SELECT id, provider, base_url, api_key, COALESCE(model_mapping, '{}'), COALESCE(daily_limit, 0) FROM relay_channels WHERE id = ?1",
                 [id],
@@ -178,7 +180,8 @@ impl RelayLedger {
 
     /// Quick enable/disable toggle for a channel without resubmitting credentials.
     pub async fn toggle_channel(&self, id: &str, enabled: bool) -> Result<(), RelayError> {
-        self.conn
+        let conn = self.conn()?;
+        conn
             .execute(
                 "UPDATE relay_channels SET enabled = ?1 WHERE id = ?2",
                 (i64::from(enabled), id.trim()),

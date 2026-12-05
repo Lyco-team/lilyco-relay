@@ -87,7 +87,7 @@ async fn forward_generic_json(
     let verified = match st.ledger.verify_api_key(&raw_key, &model.id).await {
         Ok(k) => k,
         Err(e) => {
-            st.risk.record_auth_failure(&ip);
+            crate::handlers::record_auth_fail_if_unauthorized(st, &ip, &e);
             return st.err_response(headers, e);
         }
     };
@@ -225,7 +225,7 @@ async fn forward_multipart_endpoint(
     let verified = match st.ledger.verify_api_key(&raw_key, &model.id).await {
         Ok(k) => k,
         Err(e) => {
-            st.risk.record_auth_failure(&ip);
+            crate::handlers::record_auth_fail_if_unauthorized(st, &ip, &e);
             return st.err_response(headers, e);
         }
     };

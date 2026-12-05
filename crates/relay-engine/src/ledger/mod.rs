@@ -99,8 +99,7 @@ pub struct HoldReceipt {
 
 #[derive(Clone)]
 pub struct RelayLedger {
-    _db: Arc<Database>,
-    conn: Connection,
+    db: Arc<Database>,
 }
 
 fn now_unix() -> i64 {
@@ -143,13 +142,23 @@ impl RelayLedger {
             let _ = std::fs::create_dir_all(p);
         }
         let db = Builder::new_local(db_path).build().await.map_err(map_db)?;
-        let conn = db.connect().map_err(map_db)?;
-        let ledger = Self { _db: Arc::new(db), conn };
+        let ledger = Self { db: Arc::new(db) };
         ledger.init_schema().await?;
         Ok(ledger)
     }
 
+    /// Dedicated per-call connection. libsql forbids concurrent use of one
+    /// connection ("concurrent use forbidden"), so each ledger call owns its
+    /// own handle; SQLite busy handling serializes concurrent writers.
+    fn conn(&self) -> Result<Connection, RelayError> {
+        let conn = self.db.connect().map_err(map_db)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(map_db)?;
+        Ok(conn)
+    }
+
     async fn init_schema(&self) -> Result<(), RelayError> {
+        let conn = self.conn()?;
         let stmts = [
             "CREATE TABLE IF NOT EXISTS relay_users (
                 username TEXT PRIMARY KEY,
@@ -273,13 +282,13 @@ impl RelayLedger {
             )",
         ];
         for s in stmts {
-            self.conn.execute(s, ()).await.map_err(map_db)?;
+            conn.execute(s, ()).await.map_err(map_db)?;
         }
         // Safe migrations for existing production DBs
-        let _ = self.conn.execute("ALTER TABLE relay_keys ADD COLUMN allowed_ips TEXT NOT NULL DEFAULT ''", ()).await;
-        let _ = self.conn.execute("ALTER TABLE relay_keys ADD COLUMN expired_unix INTEGER NOT NULL DEFAULT 0", ()).await;
-        let _ = self.conn.execute("ALTER TABLE relay_channels ADD COLUMN model_mapping TEXT NOT NULL DEFAULT '{}'", ()).await;
-        let _ = self.conn.execute("ALTER TABLE relay_channels ADD COLUMN daily_limit INTEGER NOT NULL DEFAULT 0", ()).await;
+        let _ = conn.execute("ALTER TABLE relay_keys ADD COLUMN allowed_ips TEXT NOT NULL DEFAULT ''", ()).await;
+        let _ = conn.execute("ALTER TABLE relay_keys ADD COLUMN expired_unix INTEGER NOT NULL DEFAULT 0", ()).await;
+        let _ = conn.execute("ALTER TABLE relay_channels ADD COLUMN model_mapping TEXT NOT NULL DEFAULT '{}'", ()).await;
+        let _ = conn.execute("ALTER TABLE relay_channels ADD COLUMN daily_limit INTEGER NOT NULL DEFAULT 0", ()).await;
         Ok(())
     }
 }
@@ -560,5 +569,43 @@ mod tests {
         let (bill_k, bill_w) = db.verify_key_for_billing(&k_sec).await.unwrap();
         assert_eq!(bill_k.quota_limit, 500);
         assert_eq!(bill_w.paid_credits, 300);
+    }
+
+    /// Regression: a single shared libsql connection rejected concurrent use
+    /// ("concurrent use forbidden"). Every ledger call must get its own handle.
+    #[tokio::test]
+    async fn concurrent_ledger_calls_do_not_collide() {
+        let db = RelayLedger::open(":memory:").await.unwrap();
+        db.sync_portal_wallet("alice", 1000).await.unwrap();
+        let (_, key) = db
+            .issue_key(
+                "alice",
+                &KeyIssueReq {
+                    name: "concurrent".into(),
+                    quota_limit: 10_000,
+                    rpm_limit: 600,
+                    scope: KeyScope::default(),
+                },
+            )
+            .await
+            .unwrap();
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let ledger = db.clone();
+            let key = key.clone();
+            tasks.push(tokio::spawn(async move {
+                let hold = ledger.pre_hold_paid(&key, 1).await?;
+                let usage = relay_core::TokenUsage { prompt_tokens: 4, completion_tokens: 2 };
+                ledger.settle_hold(&hold, "model", usage, 1).await?;
+                ledger.dashboard_stats().await.map(|s| s.total_requests)
+            }));
+        }
+        for task in tasks {
+            let requests = task.await.unwrap().expect("concurrent ledger call failed");
+            assert!(requests > 0);
+        }
+        let stats = db.dashboard_stats().await.unwrap();
+        assert_eq!(stats.total_requests, 16);
+        assert_eq!(db.get_wallet("alice").await.unwrap().paid_credits, 984);
     }
 }

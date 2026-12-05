@@ -23,9 +23,10 @@ fn decode_fallback_models(raw: &str) -> Result<Vec<String>, RelayError> {
 impl RelayLedger {
     /// Only the active key's authenticated owner can edit its explicit fallback list.
     pub async fn set_key_fallback(&self, username: &str, key_id: &str, req: &KeyFallbackReq) -> Result<(), RelayError> {
+        let conn = self.conn()?;
         req.validate()?;
         let owner = username.trim().to_ascii_lowercase();
-        let mut rows = self.conn.query(
+        let mut rows = conn.query(
             "SELECT allowed_models FROM relay_keys WHERE id = ?1 AND username = ?2 AND active = 1",
             (key_id, owner.as_str()),
         ).await.map_err(map_db)?;
@@ -39,7 +40,7 @@ impl RelayLedger {
         drop(rows);
         let encoded = serde_json::to_string(&req.models)
             .map_err(|_| RelayError::Storage("unable to encode key fallback policy".into()))?;
-        let changed = self.conn.execute(
+        let changed = conn.execute(
             "INSERT OR REPLACE INTO relay_key_fallback (key_id, models_json)
              SELECT id, ?1 FROM relay_keys WHERE id = ?2 AND username = ?3 AND active = 1",
             (encoded.as_str(), key_id, owner.as_str()),
@@ -57,9 +58,10 @@ impl RelayLedger {
         username: &str,
         portal_paid_credits: u64,
     ) -> Result<UserWallet, RelayError> {
+        let conn = self.conn()?;
         let u = username.trim().to_ascii_lowercase();
         let now = now_unix();
-        self.conn
+        conn
             .execute(
                 "INSERT INTO relay_users (username, paid_credits, bonus_credits, affiliate_credits, created_unix)
                  VALUES (?1, ?2, 0, 0, ?3)
@@ -72,9 +74,9 @@ impl RelayLedger {
     }
 
     pub async fn get_wallet(&self, username: &str) -> Result<UserWallet, RelayError> {
+        let conn = self.conn()?;
         let u = username.trim().to_ascii_lowercase();
-        let mut rows = self
-            .conn
+        let mut rows = conn
             .query(
                 "SELECT username, paid_credits, bonus_credits, affiliate_credits FROM relay_users WHERE username = ?1",
                 [u.as_str()],
@@ -98,6 +100,7 @@ impl RelayLedger {
         username: &str,
         req: &KeyIssueReq,
     ) -> Result<(String, ApiKeyRecord), RelayError> {
+        let conn = self.conn()?;
         req.validate()?;
         let u = username.trim().to_ascii_lowercase();
         let ts = now_unix();
@@ -107,7 +110,7 @@ impl RelayLedger {
         let key_id = format!("key_{}", &key_hash[..12]);
         let allowed = req.scope.allowed_models.join(",");
         let allowed_ips = req.scope.allowed_ips.trim().to_string();
-        self.conn
+        conn
             .execute(
                 "INSERT INTO relay_keys (id, username, name, key_hash, quota_limit, used_credits, rpm_limit, allowed_models, allowed_ips, expired_unix, active, created_unix)
                  VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9, 1, ?10)",
@@ -137,9 +140,9 @@ impl RelayLedger {
     }
 
     pub async fn list_keys(&self, username: &str) -> Result<Vec<ApiKeyRecord>, RelayError> {
+        let conn = self.conn()?;
         let u = username.trim().to_ascii_lowercase();
-        let mut rows = self
-            .conn
+        let mut rows = conn
             .query(
                 "SELECT k.id, k.username, k.quota_limit, k.used_credits, COALESCE(f.models_json, '[]') FROM relay_keys k LEFT JOIN relay_key_fallback f ON f.key_id = k.id WHERE k.username = ?1 AND k.active = 1 ORDER BY k.created_unix DESC",
                 [u.as_str()],
@@ -160,8 +163,9 @@ impl RelayLedger {
     }
 
     pub async fn revoke_key(&self, username: &str, key_id: &str) -> Result<(), RelayError> {
+        let conn = self.conn()?;
         let u = username.trim().to_ascii_lowercase();
-        self.conn
+        conn
             .execute(
                 "UPDATE relay_keys SET active = 0 WHERE id = ?1 AND username = ?2",
                 (key_id.trim(), u.as_str()),
@@ -172,9 +176,9 @@ impl RelayLedger {
     }
 
     pub async fn list_usage(&self, username: &str) -> Result<Vec<UsageEntry>, RelayError> {
+        let conn = self.conn()?;
         let u = username.trim().to_ascii_lowercase();
-        let mut rows = self
-            .conn
+        let mut rows = conn
             .query(
                 "SELECT model, prompt_tokens, completion_tokens, credits_charged FROM relay_usage_logs WHERE username = ?1 ORDER BY created_unix DESC LIMIT 50",
                 [u.as_str()],
@@ -198,9 +202,9 @@ impl RelayLedger {
         raw_key: &str,
         model_id: &str,
     ) -> Result<VerifiedKey, RelayError> {
+        let conn = self.conn()?;
         let key_hash = sha256_b64(raw_key.trim());
-        let mut rows = self
-            .conn
+        let mut rows = conn
             .query(
                 "SELECT k.id, k.username, k.quota_limit, k.used_credits, k.allowed_models, k.active, k.allowed_ips, k.expired_unix, COALESCE(f.models_json, '[]') FROM relay_keys k LEFT JOIN relay_key_fallback f ON f.key_id = k.id WHERE k.key_hash = ?1",
                 [key_hash.as_str()],
@@ -240,6 +244,7 @@ impl RelayLedger {
         key: &ApiKeyRecord,
         hold_credits: u64,
     ) -> Result<HoldReceipt, RelayError> {
+        let conn = self.conn()?;
         if hold_credits > 0
             && key.quota_limit > 0
             && key.used_credits.saturating_add(hold_credits) > key.quota_limit
@@ -259,7 +264,7 @@ impl RelayLedger {
             )));
         }
         if hold_credits > 0 {
-            let affected = self.conn
+            let affected = conn
                 .execute(
                     "UPDATE relay_users SET paid_credits = paid_credits - ?1 WHERE username = ?2 AND paid_credits >= ?1",
                     (hold_credits as i64, key.username.as_str()),
@@ -294,10 +299,9 @@ impl RelayLedger {
         metrics: Option<super::RequestMetrics>,
     ) -> Result<(), RelayError> {
         let (model, usage, actual_credits) = settlement;
-        // A dedicated connection prevents unrelated queries on the shared ledger
-        // connection from becoming part of this transaction.
-        let mut conn = self._db.connect().map_err(map_db)?;
-        conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(map_db)?;
+        // A dedicated connection prevents unrelated queries on other ledger
+        // connections from becoming part of this transaction.
+        let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(turso::transaction::TransactionBehavior::Immediate)
             .await.map_err(map_db)?;
         let inserted = tx.execute(
@@ -351,12 +355,13 @@ impl RelayLedger {
 
     /// Bind lifelong referrer (anti-self-referral guard).
     pub async fn bind_referrer(&self, buyer: &str, referrer: &str) -> Result<(), RelayError> {
+        let conn = self.conn()?;
         let b = buyer.trim().to_ascii_lowercase();
         let r = referrer.trim().to_ascii_lowercase();
         if b.is_empty() || r.is_empty() || b == r {
             return Err(RelayError::InvalidInput("cannot self-refer".into()));
         }
-        self.conn
+        conn
             .execute(
                 "UPDATE relay_users SET referrer = ?1 WHERE username = ?2 AND referrer = ''",
                 (r.as_str(), b.as_str()),
@@ -374,16 +379,16 @@ impl RelayLedger {
         credits: u64,
         rate_bps: u32,
     ) -> Result<u64, RelayError> {
+        let conn = self.conn()?;
         let b = buyer.trim().to_ascii_lowercase();
-        self.conn
+        conn
             .execute(
                 "UPDATE relay_users SET paid_credits = paid_credits + ?1 WHERE username = ?2",
                 (credits as i64, b.as_str()),
             )
             .await
             .map_err(map_db)?;
-        let mut rows = self
-            .conn
+        let mut rows = conn
             .query("SELECT referrer FROM relay_users WHERE username = ?1", [b.as_str()])
             .await
             .map_err(map_db)?;
@@ -395,7 +400,7 @@ impl RelayLedger {
         if comm == 0 {
             return Ok(0);
         }
-        self.conn
+        conn
             .execute(
                 "INSERT OR IGNORE INTO relay_affiliate_logs (order_id, referrer, buyer, topup_credits, commission_credits, created_unix)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -403,7 +408,7 @@ impl RelayLedger {
             )
             .await
             .map_err(map_db)?;
-        self.conn
+        conn
             .execute(
                 "UPDATE relay_users SET affiliate_credits = affiliate_credits + ?1 WHERE username = ?2",
                 (comm as i64, referrer.as_str()),
@@ -414,12 +419,13 @@ impl RelayLedger {
     }
 
     pub async fn transfer_affiliate_to_paid(&self, username: &str) -> Result<u64, RelayError> {
+        let conn = self.conn()?;
         let w = self.get_wallet(username).await?;
         if w.affiliate_credits == 0 {
             return Err(RelayError::InvalidInput("no affiliate credits available to transfer".into()));
         }
         let amt = w.affiliate_credits;
-        self.conn
+        conn
             .execute(
                 "UPDATE relay_users SET paid_credits = paid_credits + ?1, affiliate_credits = 0 WHERE username = ?2",
                 (amt as i64, w.username.as_str()),
@@ -431,8 +437,8 @@ impl RelayLedger {
 
 
     pub async fn dashboard_stats(&self) -> Result<DashboardStats, RelayError> {
-        let mut rows = self
-            .conn
+        let conn = self.conn()?;
+        let mut rows = conn
             .query(
                 "SELECT COUNT(*), COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0), COALESCE(SUM(credits_charged),0) FROM relay_usage_logs",
                 (),
@@ -457,9 +463,10 @@ impl RelayLedger {
 
 
     pub async fn count_active_keys(&self, username: &str) -> Result<u32, RelayError> {
+        let conn = self.conn()?;
         let u = username.trim().to_ascii_lowercase();
         let q = query::sql_count_active_keys();
-        let mut rows = self.conn.query(&q, [u.as_str()]).await.map_err(map_db)?;
+        let mut rows = conn.query(&q, [u.as_str()]).await.map_err(map_db)?;
         if let Some(row) = rows.next().await.map_err(map_db)? {
             return Ok(col_u64(&row, 0) as u32);
         }
@@ -473,11 +480,12 @@ impl RelayLedger {
         username: Option<&str>,
         limit: i64,
     ) -> Result<Vec<UsageLogItem>, RelayError> {
+        let conn = self.conn()?;
         let lim = limit.clamp(1, 100);
         let mut rows = match username {
             Some(u) => {
                 let low = u.trim().to_ascii_lowercase();
-                self.conn
+                conn
                     .query(
                         "SELECT model, prompt_tokens + completion_tokens, credits_charged, created_unix
                          FROM relay_usage_logs WHERE username = ?1 ORDER BY created_unix DESC LIMIT ?2",
@@ -486,8 +494,7 @@ impl RelayLedger {
                     .await
                     .map_err(map_db)?
             }
-            None => self
-                .conn
+            None => conn
                 .query(
                     "SELECT model, prompt_tokens + completion_tokens, credits_charged, created_unix
                      FROM relay_usage_logs ORDER BY created_unix DESC LIMIT ?1",
@@ -516,10 +523,10 @@ impl RelayLedger {
         key_id: &str,
         req: &KeyUpdateReq,
     ) -> Result<(), RelayError> {
+        let conn = self.conn()?;
         let u = username.trim().to_ascii_lowercase();
         let kid = key_id.trim();
-        let mut rows = self
-            .conn
+        let mut rows = conn
             .query(
                 "SELECT name, quota_limit, active, allowed_models, allowed_ips, expired_unix FROM relay_keys WHERE id = ?1 AND username = ?2",
                 (kid, u.as_str()),
@@ -547,7 +554,7 @@ impl RelayLedger {
             .as_ref()
             .map(|s| s.expired_unix)
             .unwrap_or_else(|| col_u64(&row, 5) as i64);
-        self.conn
+        conn
             .execute(
                 "UPDATE relay_keys SET name=?1, quota_limit=?2, active=?3, allowed_models=?4, allowed_ips=?5, expired_unix=?6 WHERE id=?7 AND username=?8",
                 (name.as_str(), quota as i64, active, allowed_models.as_str(), allowed_ips.as_str(), expired_unix, kid, u.as_str()),
@@ -564,11 +571,12 @@ impl RelayLedger {
         username: Option<&str>,
         limit: i64,
     ) -> Result<Vec<ModelUsageBreakdown>, RelayError> {
+        let conn = self.conn()?;
         let lim = limit.clamp(1, 50);
         let mut rows = match username {
             Some(u) => {
                 let low = u.trim().to_ascii_lowercase();
-                self.conn
+                conn
                     .query(
                         "SELECT model, COUNT(*), COALESCE(SUM(prompt_tokens + completion_tokens),0), COALESCE(SUM(credits_charged),0)
                          FROM relay_usage_logs WHERE username = ?1 GROUP BY model ORDER BY COUNT(*) DESC LIMIT ?2",
@@ -577,8 +585,7 @@ impl RelayLedger {
                     .await
                     .map_err(map_db)?
             }
-            None => self
-                .conn
+            None => conn
                 .query(
                     "SELECT model, COUNT(*), COALESCE(SUM(prompt_tokens + completion_tokens),0), COALESCE(SUM(credits_charged),0)
                      FROM relay_usage_logs GROUP BY model ORDER BY COUNT(*) DESC LIMIT ?1",
