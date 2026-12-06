@@ -1048,6 +1048,7 @@ impl UpstreamRouter {
             return Ok(response);
         }
         let mut cooled_err = None;
+        let mut last_err = None;
         for ch in pool {
             let effective = apply_channel_mapping(ch, model);
             if self.is_model_cooled(&ch.id, &effective.upstream_model) {
@@ -1057,11 +1058,23 @@ impl UpstreamRouter {
             if !self.try_consume_channel_quota(ch) { continue; }
             let mut payload = body.clone();
             payload["model"] = serde_json::json!(effective.upstream_model);
-            let mut response = self.send_responses_request((&ch.base_url,ch.api_key.expose_secret(),&ch.provider),&ch.id,&payload).await?;
-            response.extensions_mut().insert(RouteIdentity { provider: ch.provider.clone(), channel_id: ch.id.clone() });
-            return Ok(response);
+            match self.send_responses_request((&ch.base_url, ch.api_key.expose_secret(), &ch.provider), &ch.id, &payload).await {
+                Ok(mut response) => {
+                    response.extensions_mut().insert(RouteIdentity { provider: ch.provider.clone(), channel_id: ch.id.clone() });
+                    return Ok(response);
+                }
+                Err(e) => {
+                    if !self.is_model_cooled(&ch.id, &effective.upstream_model) {
+                        let key = Self::model_cooldown_key(&ch.id, &effective.upstream_model);
+                        self.trip_cooldown(&key, 30);
+                    }
+                    last_err = Some(e);
+                }
+            }
         }
-        Err(cooled_err.unwrap_or_else(|| RelayError::UpstreamFailed("no live Responses channel".into())))
+        Err(last_err
+            .or(cooled_err)
+            .unwrap_or_else(|| RelayError::UpstreamFailed("no live Responses channel".into())))
     }
 
     async fn send_responses_request(
@@ -1084,7 +1097,10 @@ impl UpstreamRouter {
             return Ok(response);
         }
         let (path,body)=match provider {
-            "openai_chat" | "gemini_openai" => {
+            "openai_chat" | "gemini_openai" | "openai_compat" | "openrouter" => {
+                // openai_compat and openrouter upstreams expose /chat/completions only.
+                // Bridge /responses -> /chat/completions and attach CodexChatBridge so
+                // responses_json/responses_stream convert the reply back to Responses shape.
                 let (body,bridge)=relay_protocol::CodexChatBridge::prepare(payload,model)?;
                 chat_bridge=Some(bridge);
                 ("chat/completions",body)
@@ -1103,6 +1119,16 @@ impl UpstreamRouter {
         } else {request.bearer_auth(key)};
         let mut response=request.json(&body).send().await
             .map_err(|_| RelayError::UpstreamFailed("responses upstream connection failed".into()))?;
+        // Auto-fallback: if a generic provider returned 404/405 on /responses, retry via CodexChatBridge -> /chat/completions.
+        if path == "responses" && matches!(response.status().as_u16(), 404 | 405) {
+            if let Ok((chat_body, bridge)) = relay_protocol::CodexChatBridge::prepare(payload, model) {
+                let fallback_url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+                if let Ok(fallback_resp) = self.client.post(fallback_url).bearer_auth(key).json(&chat_body).send().await {
+                    response = fallback_resp;
+                    chat_bridge = Some(bridge);
+                }
+            }
+        }
         if response.status().as_u16() == 429 {
             return Err(self.rate_limit_error((channel_id, model), response.headers(), DEFAULT_RATE_LIMIT_COOLDOWN_SECS));
         }

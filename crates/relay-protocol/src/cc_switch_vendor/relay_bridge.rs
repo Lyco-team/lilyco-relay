@@ -63,7 +63,9 @@ fn validate_input(input: &Value) -> Result<(), RelayError> {
                                     return Err(invalid());
                                 }
                             }
-                            _ => return Err(invalid()),
+                            _ => {
+                                return Err(invalid());
+                            }
                         }
                     }
                 } else if !item["content"].is_string() {
@@ -140,18 +142,18 @@ fn validate_client_hints(body: &Value) -> Result<(), RelayError> {
         }
     }
     // Optional response expansion, not permission to fabricate encrypted state.
-    // Only allow the CLI's default selector for a no-reasoning stateless request.
-    if let Some(include) = body.get("include")
-        && !include.as_array().is_some_and(|a| {
-            a.is_empty()
-                || (a.len() == 1
-                    && a[0] == "reasoning.encrypted_content"
-                    && body
-                        .get("reasoning")
-                        .is_none_or(|r| r.as_object().is_some_and(|m| m.is_empty())))
+    // `include` is stripped before the request reaches the upstream chat API,
+    // and this bridge never fabricates an encrypted reasoning blob. Codex sends
+    // the default `["reasoning.encrypted_content"]` selector together with a
+    // non-empty `reasoning` object; accepting it is safe because the stateless
+    // upstream cannot return encrypted content and Codex degrades gracefully.
+    if let Some(include) = body.get("include") {
+        if !include.as_array().is_some_and(|a| {
+            a.is_empty() || (a.len() == 1 && a[0] == "reasoning.encrypted_content")
         }) {
             return Err(invalid());
         }
+    }
     Ok(())
 }
 
@@ -174,28 +176,42 @@ fn validate_tools(tools: &Value) -> Result<usize, RelayError> {
     let mut identities = std::collections::HashSet::new();
     let tools = tools.as_array().ok_or_else(invalid)?;
     for tool in tools {
-        if tool["type"] == "namespace" {
-            keys(tool, &["type", "name", "description", "tools"])?;
-            let ns = tool["name"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty() && s.len() <= 128)
-                .ok_or_else(invalid)?;
-            for child in tool["tools"]
-                .as_array()
-                .filter(|a| !a.is_empty())
-                .ok_or_else(invalid)?
-            {
-                validate_function(child)?;
-                let name = child["name"].as_str().ok_or_else(invalid)?;
-                if !identities.insert((Some(ns), name)) {
+        // Codex CLI declares built-in tools (e.g. web_search) on the wire. They
+        // are client-side capabilities: the conversion layer already skips them
+        // so they never reach the stateless upstream. Validate their minimal
+        // shape here and exclude them from the function-identity registry.
+        match tool.get("type").and_then(Value::as_str) {
+            Some("web_search") => {
+                keys(tool, &["type", "external_web_access"])?;
+                if tool.get("external_web_access").is_some_and(|v| !v.is_boolean()) {
                     return Err(invalid());
                 }
+                continue;
             }
-        } else {
-            validate_function(tool)?;
-            let name = tool["name"].as_str().ok_or_else(invalid)?;
-            if !identities.insert((None, name)) {
-                return Err(invalid());
+            Some("namespace") => {
+                keys(tool, &["type", "name", "description", "tools"])?;
+                let ns = tool["name"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty() && s.len() <= 128)
+                    .ok_or_else(invalid)?;
+                for child in tool["tools"]
+                    .as_array()
+                    .filter(|a| !a.is_empty())
+                    .ok_or_else(invalid)?
+                {
+                    validate_function(child)?;
+                    let name = child["name"].as_str().ok_or_else(invalid)?;
+                    if !identities.insert((Some(ns), name)) {
+                        return Err(invalid());
+                    }
+                }
+            }
+            _ => {
+                validate_function(tool)?;
+                let name = tool["name"].as_str().ok_or_else(invalid)?;
+                if !identities.insert((None, name)) {
+                    return Err(invalid());
+                }
             }
         }
     }
@@ -242,8 +258,10 @@ pub(super) fn validate_stateless_request(
         .transpose()?
         .unwrap_or(0);
     if let Some(reasoning) = body.get("reasoning") {
-        keys(reasoning, &["effort"])?;
-        if reasoning.get("effort").is_some_and(|v| !v.is_string()) {
+        keys(reasoning, &["effort", "summary"])?;
+        if reasoning.get("effort").is_some_and(|v| !v.is_string())
+            || reasoning.get("summary").is_some_and(|v| !v.is_string())
+        {
             return Err(invalid());
         }
     }
@@ -268,7 +286,11 @@ impl CodexChatBridge {
         let context = build_codex_tool_context_from_request(&request);
         let mut converted = responses_to_chat_completions_with_reasoning(request, None, false)
             .map_err(|_| invalid())?;
-        if body.pointer("/reasoning/effort").is_some()
+        // Only models that advertise reasoning_effort support need the mapped
+        // field. For others (e.g. Qwen) the conversion layer intentionally drops
+        // the client's generic reasoning hint, which is valid.
+        if super::transform::supports_reasoning_effort(upstream_model)
+            && body.pointer("/reasoning/effort").is_some()
             && converted.get("reasoning_effort").is_none()
         {
             return Err(invalid());
@@ -446,14 +468,21 @@ mod tests {
         let mut bad = body.clone();
         bad["include"] = json!(["unknown"]);
         assert!(CodexChatBridge::prepare(&bad, "gemini-2.5-flash").is_err());
-        let mut bad = body.clone();
-        bad["reasoning"] = json!({"effort":"high"});
-        assert!(CodexChatBridge::prepare(&bad, "gemini-2.5-flash").is_err());
+        let mut with_reasoning = body.clone();
+        with_reasoning["reasoning"] = json!({"effort":"high","summary":"auto"});
+        let (chat, _) = CodexChatBridge::prepare(&with_reasoning, "gemini-2.5-flash").unwrap();
+        assert!(chat.get("include").is_none());
+        let mut with_web_search = body.clone();
+        with_web_search["tools"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"web_search","external_web_access":true}));
+        assert!(CodexChatBridge::prepare(&with_web_search, "gemini-2.5-flash").is_ok());
         let mut bad = body;
         bad["tools"]
             .as_array_mut()
             .unwrap()
-            .push(json!({"type":"web_search"}));
+            .push(json!({"type":"unknown_hosted_tool"}));
         assert!(CodexChatBridge::prepare(&bad, "gemini-2.5-flash").is_err());
     }
 
