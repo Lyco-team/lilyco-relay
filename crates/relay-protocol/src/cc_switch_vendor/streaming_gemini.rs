@@ -446,8 +446,8 @@ fn convert_gemini_stream<'a, E: std::error::Error + Send + 'static>(
             yield Ok(encode_sse("message_start", &event));
         }
 
-        if accumulated_text.is_empty() {
-            if let Some(blocked_text) = blocked_text.clone() {
+        if accumulated_text.is_empty()
+            && let Some(blocked_text) = blocked_text.clone() {
                 let index = *text_block_index.get_or_insert_with(|| {
                     let assigned = next_content_index;
                     next_content_index += 1;
@@ -477,17 +477,15 @@ fn convert_gemini_stream<'a, E: std::error::Error + Send + 'static>(
                 });
                 yield Ok(encode_sse("content_block_delta", &delta_event));
             }
-        }
 
-        if let Some(index) = text_block_index {
-            if open_indices.remove(&index) {
+        if let Some(index) = text_block_index
+            && open_indices.remove(&index) {
                 let stop_event = json!({
                     "type": "content_block_stop",
                     "index": index
                 });
                 yield Ok(encode_sse("content_block_stop", &stop_event));
             }
-        }
 
         if let (Some(store), Some(provider_id), Some(session_id)) = (
             shadow_store.as_ref(),

@@ -160,14 +160,13 @@ fn responses_json_to_anthropic_sse(
                         "content_block_start",
                         &json!({"type":"content_block_start","index":index,"content_block":{"type":"text","text":""}}),
                     ));
-                    if let Some(text) = block.get("text").and_then(Value::as_str) {
-                        if !text.is_empty() {
+                    if let Some(text) = block.get("text").and_then(Value::as_str)
+                        && !text.is_empty() {
                             events.push(anthropic_sse(
                                 "content_block_delta",
                                 &json!({"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":text}}),
                             ));
                         }
-                    }
                     events.push(anthropic_sse(
                         "content_block_stop",
                         &json!({"type":"content_block_stop","index":index}),
@@ -252,22 +251,20 @@ fn responses_json_to_anthropic_sse(
                         "content_block_start",
                         &json!({"type":"content_block_start","index":index,"content_block":{"type":"thinking","thinking":""}}),
                     ));
-                    if let Some(thinking) = block.get("thinking").and_then(Value::as_str) {
-                        if !thinking.is_empty() {
+                    if let Some(thinking) = block.get("thinking").and_then(Value::as_str)
+                        && !thinking.is_empty() {
                             events.push(anthropic_sse(
                                 "content_block_delta",
                                 &json!({"type":"content_block_delta","index":index,"delta":{"type":"thinking_delta","thinking":thinking}}),
                             ));
                         }
-                    }
-                    if let Some(signature) = block.get("signature").and_then(Value::as_str) {
-                        if !signature.is_empty() {
+                    if let Some(signature) = block.get("signature").and_then(Value::as_str)
+                        && !signature.is_empty() {
                             events.push(anthropic_sse(
                                 "content_block_delta",
                                 &json!({"type":"content_block_delta","index":index,"delta":{"type":"signature_delta","signature":signature}}),
                             ));
                         }
-                    }
                     events.push(anthropic_sse(
                         "content_block_stop",
                         &json!({"type":"content_block_stop","index":index}),
@@ -1196,13 +1193,12 @@ impl BufferedCitationTextState {
         } else {
             self.close_open_part();
         }
-        if let Some(annotations) = value.get("annotations").and_then(Value::as_array) {
-            if let Some(index) = self.last_unkeyed_part {
+        if let Some(annotations) = value.get("annotations").and_then(Value::as_array)
+            && let Some(index) = self.last_unkeyed_part {
                 for annotation in annotations {
                     Self::append_annotation(&mut self.parts[index], annotation);
                 }
             }
-        }
         true
     }
 
@@ -1533,11 +1529,9 @@ impl BufferedCitationTextState {
             .get("text")
             .and_then(Value::as_str)
             .filter(|text| !text.is_empty())
-        {
-            if accept_annotations {
+            && accept_annotations {
                 accept_annotations = self.record_text(data, text);
             }
-        }
         if !accept_annotations {
             return;
         }
@@ -2939,8 +2933,8 @@ impl ResponsesToAnthropicState {
             if self.preserve_web_search_citations && item_type != "message" {
                 let pending_text = self.buffered_citation_text.render_pending_parts();
                 let mut reusable_text_index = None;
-                if !pending_text.is_empty() {
-                    if let Some(index) = self.current_text_index.take() {
+                if !pending_text.is_empty()
+                    && let Some(index) = self.current_text_index.take() {
                         let was_open = self.open_indices.remove(&index);
                         if was_open {
                             out.push(anthropic_sse(
@@ -2954,7 +2948,6 @@ impl ResponsesToAnthropicState {
                             self.fallback_open_index = None;
                         }
                     }
-                }
                 for text in pending_text {
                     let index = reusable_text_index.take().unwrap_or_else(|| {
                         let index = self.next_content_index;
@@ -3513,8 +3506,8 @@ impl ResponsesToAnthropicState {
                 .reasoning_text_by_index
                 .get(&index)
                 .is_some_and(|value| !value.is_empty());
-            if !already_emitted {
-                if let Some(text) = data
+            if !already_emitted
+                && let Some(text) = data
                     .get("text")
                     .and_then(Value::as_str)
                     .filter(|value| !value.is_empty())
@@ -3547,7 +3540,6 @@ impl ResponsesToAnthropicState {
                     );
                     out.push(Bytes::from(sse));
                 }
-            }
         }
     }
 
@@ -4175,8 +4167,8 @@ impl ResponsesToAnthropicState {
         if self.preserve_web_search_citations {
             let pending_text = self.buffered_citation_text.render_pending_parts();
             let mut reusable_text_index = None;
-            if !pending_text.is_empty() {
-                if let Some(text_index) = self.current_text_index.take() {
+            if !pending_text.is_empty()
+                && let Some(text_index) = self.current_text_index.take() {
                     let was_open = self.open_indices.remove(&text_index);
                     if was_open {
                         out.push(anthropic_sse(
@@ -4190,7 +4182,6 @@ impl ResponsesToAnthropicState {
                         self.fallback_open_index = None;
                     }
                 }
-            }
             for text in pending_text {
                 let index = reusable_text_index.take().unwrap_or_else(|| {
                     let index = self.next_content_index;
@@ -4415,8 +4406,8 @@ impl ResponsesToAnthropicState {
             .get("encrypted_content")
             .and_then(Value::as_str)
             .is_some_and(|value| !value.is_empty());
-        if encrypted {
-            if let Some(envelope) = encode_openai_reasoning_item(&final_item) {
+        if encrypted
+            && let Some(envelope) = encode_openai_reasoning_item(&final_item) {
                 if self.open_indices.contains(&index) {
                     let signature_event = json!({
                         "type": "content_block_delta",
@@ -4461,7 +4452,6 @@ impl ResponsesToAnthropicState {
                     out.push(Bytes::from(signature_sse));
                 }
             }
-        }
         if self.open_indices.remove(&index) {
             let stop_event = json!({"type": "content_block_stop", "index": index});
             let stop_sse = format!(
@@ -4552,8 +4542,8 @@ impl ResponsesToAnthropicState {
             if self.preserve_web_search_citations {
                 let pending_text = self.buffered_citation_text.render_pending_parts();
                 let mut reusable_text_index = None;
-                if !pending_text.is_empty() {
-                    if let Some(index) = self.current_text_index.take() {
+                if !pending_text.is_empty()
+                    && let Some(index) = self.current_text_index.take() {
                         let was_open = self.open_indices.remove(&index);
                         if was_open {
                             out.push(anthropic_sse(
@@ -4564,7 +4554,6 @@ impl ResponsesToAnthropicState {
                             reusable_text_index = Some(index);
                         }
                     }
-                }
                 for text in pending_text {
                     let index = reusable_text_index.take().unwrap_or_else(|| {
                         let index = self.next_content_index;

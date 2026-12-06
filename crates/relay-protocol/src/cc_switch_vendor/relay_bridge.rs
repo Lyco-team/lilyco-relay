@@ -112,14 +112,13 @@ fn validate_input(input: &Value) -> Result<(), RelayError> {
 // Codex CLI sends client-only correlation and cache hints even for stateless
 // providers. Validate their shapes and never forward identifiers to another tenant.
 fn validate_client_hints(body: &Value) -> Result<(), RelayError> {
-    if let Some(key) = body.get("prompt_cache_key") {
-        if !key
+    if let Some(key) = body.get("prompt_cache_key")
+        && !key
             .as_str()
             .is_some_and(|s| !s.is_empty() && s.len() <= 256)
         {
             return Err(invalid());
         }
-    }
     if let Some(metadata) = body.get("client_metadata") {
         keys(
             metadata,
@@ -142,8 +141,8 @@ fn validate_client_hints(body: &Value) -> Result<(), RelayError> {
     }
     // Optional response expansion, not permission to fabricate encrypted state.
     // Only allow the CLI's default selector for a no-reasoning stateless request.
-    if let Some(include) = body.get("include") {
-        if !include.as_array().is_some_and(|a| {
+    if let Some(include) = body.get("include")
+        && !include.as_array().is_some_and(|a| {
             a.is_empty()
                 || (a.len() == 1
                     && a[0] == "reasoning.encrypted_content"
@@ -153,7 +152,6 @@ fn validate_client_hints(body: &Value) -> Result<(), RelayError> {
         }) {
             return Err(invalid());
         }
-    }
     Ok(())
 }
 
@@ -278,21 +276,18 @@ impl CodexChatBridge {
         // A false strict flag is already enforced by allowing only strict=false above.
         if let Some(tools) = converted.get_mut("tools").and_then(Value::as_array_mut) {
             for tool in tools {
-                if tool["function"]["strict"] == false {
-                    if let Some(f) = tool["function"].as_object_mut() {
+                if tool["function"]["strict"] == false
+                    && let Some(f) = tool["function"].as_object_mut() {
                         f.remove("strict");
                     }
-                }
             }
         }
         let mut checked = converted.clone();
-        if let Some(obj) = checked.as_object_mut() {
-            if let Some(max) = obj.remove("max_completion_tokens") {
-                if obj.insert("max_tokens".into(), max).is_some() {
+        if let Some(obj) = checked.as_object_mut()
+            && let Some(max) = obj.remove("max_completion_tokens")
+                && obj.insert("max_tokens".into(), max).is_some() {
                     return Err(invalid());
                 }
-            }
-        }
         let req: ChatReq = serde_json::from_value(checked).map_err(|_| invalid())?;
         req.validate()?;
         if req.tools.len() != tool_count {

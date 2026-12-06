@@ -6,28 +6,25 @@ use serde_json::{Map, Value, json};
 // 不依赖 provider meta 的 outputFormat 声明，因此对各家 Chat 兼容接口都能兜底提取。
 pub(crate) fn extract_reasoning_field_text(value: &Value) -> Option<String> {
     for key in ["reasoning_content", "reasoning"] {
-        if let Some(text) = value.get(key).and_then(|v| v.as_str()) {
-            if !text.is_empty() {
+        if let Some(text) = value.get(key).and_then(|v| v.as_str())
+            && !text.is_empty() {
                 return Some(text.to_string());
             }
-        }
     }
 
     if let Some(reasoning) = value.get("reasoning") {
         for key in ["content", "text", "summary"] {
-            if let Some(text) = reasoning.get(key).and_then(|v| v.as_str()) {
-                if !text.is_empty() {
+            if let Some(text) = reasoning.get(key).and_then(|v| v.as_str())
+                && !text.is_empty() {
                     return Some(text.to_string());
                 }
-            }
         }
     }
 
-    if let Some(details) = value.get("reasoning_details") {
-        if let Some(text) = extract_reasoning_details_text(details) {
+    if let Some(details) = value.get("reasoning_details")
+        && let Some(text) = extract_reasoning_details_text(details) {
             return Some(text);
         }
-    }
 
     None
 }
@@ -51,11 +48,10 @@ fn extract_reasoning_details_text(value: &Value) -> Option<String> {
 
 fn extract_reasoning_detail_part_text(value: &Value) -> Option<String> {
     for key in ["text", "content", "summary"] {
-        if let Some(text) = value.get(key).and_then(|v| v.as_str()) {
-            if !text.is_empty() {
+        if let Some(text) = value.get(key).and_then(|v| v.as_str())
+            && !text.is_empty() {
                 return Some(text.to_string());
             }
-        }
     }
 
     if let Some(parts) = value.get("parts").and_then(|v| v.as_array()) {
@@ -73,11 +69,10 @@ fn extract_reasoning_detail_part_text(value: &Value) -> Option<String> {
 
 pub(crate) fn extract_reasoning_summary_text(value: &Value) -> Option<String> {
     for key in ["reasoning_content", "content", "text"] {
-        if let Some(text) = value.get(key).and_then(|v| v.as_str()) {
-            if !text.is_empty() {
+        if let Some(text) = value.get(key).and_then(|v| v.as_str())
+            && !text.is_empty() {
                 return Some(text.to_string());
             }
-        }
     }
 
     let summary = value.get("summary")?;
@@ -325,11 +320,10 @@ pub(crate) fn response_function_call_item_with_namespace(
 ) -> Value {
     let mut item =
         response_function_call_item(item_id, status, call_id, name, arguments, reasoning);
-    if let Some(namespace) = namespace.filter(|value| !value.is_empty()) {
-        if let Some(obj) = item.as_object_mut() {
+    if let Some(namespace) = namespace.filter(|value| !value.is_empty())
+        && let Some(obj) = item.as_object_mut() {
             obj.insert("namespace".to_string(), json!(namespace));
         }
-    }
     item
 }
 

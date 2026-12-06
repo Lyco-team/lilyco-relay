@@ -102,14 +102,13 @@ fn anthropic_tool_result_to_responses_output(block: &Value) -> Value {
     let is_error = block.get("is_error").and_then(Value::as_bool) == Some(true);
     let content = block.get("content");
 
-    if !is_error {
-        if let Some(text @ Value::String(_)) = content {
+    if !is_error
+        && let Some(text @ Value::String(_)) = content {
             if let Some(output) = alternate_image_tool_result_to_responses(text) {
                 return Value::Array(output);
             }
             return text.clone();
         }
-    }
 
     let mut output = Vec::new();
     if is_error {
@@ -801,8 +800,7 @@ fn markdown_code_scan(text: &str) -> MarkdownCodeScan {
                 mask[line_start..line_end].fill(true);
                 if let Some((candidate, length, suffix_start)) =
                     markdown_fence_at(line, content_start)
-                {
-                    if candidate == open_fence.marker
+                    && candidate == open_fence.marker
                         && length >= open_fence.minimum_length
                         && line[suffix_start..]
                             .iter()
@@ -810,7 +808,6 @@ fn markdown_code_scan(text: &str) -> MarkdownCodeScan {
                     {
                         fence = None;
                     }
-                }
             } else {
                 // A fenced block cannot outlive its blockquote/list container.
                 // Re-process this line as top-level Markdown.
@@ -832,8 +829,8 @@ fn markdown_code_scan(text: &str) -> MarkdownCodeScan {
                 in_indented_code = true;
                 handled_as_indented = true;
             }
-            if !handled_as_indented {
-                if let Some((new_fence, suffix_start)) = markdown_fence(line) {
+            if !handled_as_indented
+                && let Some((new_fence, suffix_start)) = markdown_fence(line) {
                     // A backtick fence's info string cannot itself contain a backtick.
                     // Treat such a line as ordinary text instead of masking the rest
                     // of the response as an unterminated code block.
@@ -842,7 +839,6 @@ fn markdown_code_scan(text: &str) -> MarkdownCodeScan {
                         fence = Some(new_fence);
                     }
                 }
-            }
         }
         previous_line_blank = line_blank;
         line_start = line_end;
@@ -1096,12 +1092,12 @@ fn markdown_reference_definitions(
             .iter()
             .take_while(|byte| **byte == b' ')
             .count();
-        if indentation <= 3 && line.as_bytes().get(indentation) == Some(&b'[') {
-            if let Some(closing) = markdown_closing_bracket(line, indentation) {
-                if line.as_bytes().get(closing + 1) == Some(&b':') {
+        if indentation <= 3 && line.as_bytes().get(indentation) == Some(&b'[')
+            && let Some(closing) = markdown_closing_bracket(line, indentation)
+                && line.as_bytes().get(closing + 1) == Some(&b':') {
                     let label = normalize_markdown_reference_label(&line[indentation + 1..closing]);
-                    if !label.is_empty() {
-                        if let Some(destination) =
+                    if !label.is_empty()
+                        && let Some(destination) =
                             markdown_reference_destination(&line[closing + 2..])
                         {
                             definitions.push(MarkdownReferenceDefinition {
@@ -1111,10 +1107,7 @@ fn markdown_reference_definitions(
                                 line_end,
                             });
                         }
-                    }
                 }
-            }
-        }
         line_start = line_end;
     }
     definitions
@@ -1846,13 +1839,11 @@ pub fn anthropic_to_responses(
     }
 
     // Map Anthropic thinking → OpenAI Responses reasoning.effort
-    if let Some(model_name) = body.get("model").and_then(|m| m.as_str()) {
-        if super::transform::supports_reasoning_effort(model_name) {
-            if let Some(effort) = super::transform::resolve_reasoning_effort(&body) {
+    if let Some(model_name) = body.get("model").and_then(|m| m.as_str())
+        && super::transform::supports_reasoning_effort(model_name)
+            && let Some(effort) = super::transform::resolve_reasoning_effort(&body) {
                 result["reasoning"] = json!({ "effort": effort });
             }
-        }
-    }
 
     // stop_sequences → 丢弃 (Responses API 不支持)
 
@@ -1967,13 +1958,12 @@ pub fn anthropic_to_responses(
     if let Some(v) = body.get("tool_choice") {
         result["tool_choice"] =
             map_tool_choice_to_responses(v, &hosted_web_search_names, is_codex_oauth);
-        if is_codex_oauth {
-            if let Some(disable_parallel) =
+        if is_codex_oauth
+            && let Some(disable_parallel) =
                 v.get("disable_parallel_tool_use").and_then(Value::as_bool)
             {
                 result["parallel_tool_calls"] = json!(!disable_parallel);
             }
-        }
     }
 
     const WEB_SEARCH_SOURCES_MARKER: &str = "web_search_call.action.sources";
@@ -2049,8 +2039,8 @@ pub fn anthropic_to_responses(
             Some("gpt-6.2-sol" | "gpt-6.2-astra")
         );
 
-        if use_developer_instructions {
-            if let Some(instructions) = result
+        if use_developer_instructions
+            && let Some(instructions) = result
                 .get("instructions")
                 .and_then(Value::as_str)
                 .filter(|text| !text.is_empty())
@@ -2073,7 +2063,6 @@ pub fn anthropic_to_responses(
                     obj.remove("instructions");
                 }
             }
-        }
 
         if let Some(obj) = result.as_object_mut() {
             // —— 删除 ChatGPT 反代不接受的字段 ——
@@ -2314,11 +2303,9 @@ pub(crate) fn build_anthropic_usage_from_responses(usage: Option<&Value>) -> Val
     if let Some(cached) = u
         .pointer("/prompt_tokens_details/cached_tokens")
         .and_then(|v| v.as_u64())
-    {
-        if result.get("cache_read_input_tokens").is_none() {
+        && result.get("cache_read_input_tokens").is_none() {
             result["cache_read_input_tokens"] = json!(cached);
         }
-    }
     // GPT-5.6+ reports cache writes in the nested OpenAI token-details object.
     // Treat writes as Anthropic cache creation so the downstream client and
     // billing layer can distinguish them from fresh input.
@@ -2740,13 +2727,11 @@ pub(crate) fn responses_to_anthropic_with_web_search_options(
                             if let Some(text) = output_text_with_url_citations(block) {
                                 content.push(json!({"type": "text", "text": text}));
                             }
-                        } else if block_type == "refusal" {
-                            if let Some(refusal) = block.get("refusal").and_then(|t| t.as_str()) {
-                                if !refusal.is_empty() {
+                        } else if block_type == "refusal"
+                            && let Some(refusal) = block.get("refusal").and_then(|t| t.as_str())
+                                && !refusal.is_empty() {
                                     content.push(json!({"type": "text", "text": refusal}));
                                 }
-                            }
-                        }
                     }
                 }
             }

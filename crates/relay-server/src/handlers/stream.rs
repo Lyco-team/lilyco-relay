@@ -329,9 +329,8 @@ fn gemini_translated_stream(upstream:reqwest::Response,mut guard:BillingGuard,mu
                         value["usageMetadata"]=Value::Object(usage.clone());
                     }
                     let measured=relay_protocol::ClaudeGeminiBridge::anthropic_usage(&value);
-                    if !measured.is_null(){
-                        if let Ok(mut snapshot)=usage_ref.lock(){*snapshot=measured;}
-                    }
+                    if !measured.is_null()
+                        && let Ok(mut snapshot)=usage_ref.lock(){*snapshot=measured;}
                     billing.observe(&value);
                     // The original converter handles cumulative snapshots. Match
                     // its text delta heuristic for estimated billing, and use a
@@ -388,8 +387,8 @@ fn gemini_translated_stream(upstream:reqwest::Response,mut guard:BillingGuard,mu
                 }
             }
         }
-        if stopped&&!failed{
-            if let Some(mut value)=end{
+        if stopped&&!failed
+            && let Some(mut value)=end{
                 if !guard.observation.metrics.usage.reported{value["usage"]=Value::Null;}
                 let mut terminal_frames=vec![];
                 let valid=if let Some(converter)=codex.as_mut(){
@@ -423,7 +422,6 @@ fn gemini_translated_stream(upstream:reqwest::Response,mut guard:BillingGuard,mu
                     }
                 }
             }
-        }
         guard.set_outcome(RequestOutcome::Failed);
         let _=guard.settle().await;
         let error=if responses{json!({"type":"error","code":"upstream_error","message":"Gemini stream failed or truncated"})}
@@ -617,13 +615,12 @@ pub(super) fn stream_response(upstream: reqwest::Response, mut guard: BillingGua
         let mut translator = AnthropicStream::default();
         let mut saw_done = false;
         let mut failure = "upstream stream ended before completion";
-        if matches!(mode, StreamMode::Anthropic) {
-            if let Some(billing) = guard.billing.as_ref() {
+        if matches!(mode, StreamMode::Anthropic)
+            && let Some(billing) = guard.billing.as_ref() {
                 let start = AnthropicStream::start(
                     &format!("msg_{}", billing.hold.hold_id), &billing.model_id, guard.usage.prompt_est);
                 yield Ok::<Event, Infallible>(encode_event(start));
             }
-        }
         while let Some(item) = es.next().await {
             let Ok(ev) = item else { break; };
             if ev.data.trim() == "[DONE]" {
@@ -642,12 +639,11 @@ pub(super) fn stream_response(upstream: reqwest::Response, mut guard: BillingGua
                     continue;
                 }
             }
-            if let Some(repair) = repair.as_mut() {
-                if repair.repair(&mut value).is_err() {
+            if let Some(repair) = repair.as_mut()
+                && repair.repair(&mut value).is_err() {
                     failure = "invalid Gemini tool stream";
                     break;
                 }
-            }
             match &mode {
                 StreamMode::OpenAi { expose_usage } => {
                     if let Some(event) = openai_event(value, *expose_usage) {
@@ -683,14 +679,12 @@ pub(super) fn stream_response(upstream: reqwest::Response, mut guard: BillingGua
                 }
             }
         } else { Vec::new() };
-        if saw_done {
-            if let (Some(repair),Some(replay))=(&repair,&replay) {
-                if repair.save_signatures(replay).is_err() {
+        if saw_done
+            && let (Some(repair),Some(replay))=(&repair,&replay)
+                && repair.save_signatures(replay).is_err() {
                     saw_done=false;
                     failure="Gemini signature provenance unavailable";
                 }
-            }
-        }
         guard.set_outcome(if saw_done { RequestOutcome::Success } else { RequestOutcome::Failed });
         let settled = guard.settle().await.is_ok();
         if saw_done && settled {
