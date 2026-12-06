@@ -12,7 +12,7 @@ pub use types::{
     ChannelRouting, ChannelToggleReq, ChannelUpsertReq, ChatContent, ChatMessage, ChatReq,
     ChatTool, ChatToolCall, ChatToolCallFunction, ChatToolChoice, ChatToolChoiceFunction,
     ChatToolChoiceMode, ChatToolChoiceName, ChatToolFunction, ChatToolKind, ClientIp,
-    ContentPart, EmbeddingReq, ImageGenReq, ImageUrlPart, KeyIssueReq, KeyScope,
+    ContentPart, EmbeddingReq, ImageGenReq, ImageUrlPart, KeyFallbackReq, KeyIssueReq, KeyScope,
     KeyUpdateReq, ModelPricingOverride, ModelRateSpec, ModelUsageBreakdown, OptionUpdateReq,
     PortalAuthReq, PricingRate, RedeemCodeReq, RedemptionCreateReq, RedemptionRecord, RerankReq,
     ReasoningEffort, ResellKeyBatchReq, TokenUsage, TrialCardItem, UsageLogItem, UserRole, UserRolePolicy,

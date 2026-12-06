@@ -1,10 +1,11 @@
 import { useState } from "react";
 import { Copy, KeyRound, Plus, Terminal, Trash2, Lock } from "lucide-react";
-import { issueApiKey, revokeApiKey, type MeResp } from "../api";
+import { issueApiKey, revokeApiKey, updateKeyFallback, type MeResp, type ModelItem, type ApiKeyItem } from "../api";
 
 interface Props {
   jwt: string;
   me: MeResp | null;
+  models: ModelItem[];
   activeSecret: string;
   onSecretIssued: (secret: string) => void;
   onRefresh: () => void;
@@ -12,9 +13,59 @@ interface Props {
   onToast: (msg: string) => void;
 }
 
+function FallbackEditor({ item, models, disabled, save }: {
+  item: ApiKeyItem;
+  models: ModelItem[];
+  disabled: boolean;
+  save: (models: string[]) => Promise<void>;
+}) {
+  const [enabled, setEnabled] = useState(Boolean(item.fallback_models?.length));
+  const [selected, setSelected] = useState(item.fallback_models ?? []);
+  const eligible = models.filter((m) => m.id.startsWith("free:") && m.allow_free
+    && m.input_per_m === 0 && m.output_per_m === 0
+    && (!m.billing_mode || m.billing_mode === "token") && !m.unit_credits);
+  const [busy, setBusy] = useState(false);
+  async function apply() {
+    setBusy(true);
+    try { await save(enabled ? selected : []); } finally { setBusy(false); }
+  }
+  return (
+    <div style={{ minWidth: 210, display: "grid", gap: 7 }}>
+      <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
+        <input type="checkbox" checked={enabled} disabled={disabled || busy} onChange={(e) => setEnabled(e.target.checked)} />
+        免费备用模型
+      </label>
+      {enabled && <>
+        {Array.from({length: Math.min(selected.length + 1, 3)}, (_, index) => (
+          <select key={index} className="input" aria-label={`备用模型 ${index + 1}`}
+            value={selected[index] ?? ""} disabled={disabled || busy}
+            onChange={(e) => setSelected((old) => {
+              const next = [...old];
+              if (e.target.value) next[index] = e.target.value;
+              else next.splice(index, 1);
+              return next;
+            })}>
+            <option value="">选择备用模型 {index + 1}</option>
+            {selected[index] && !eligible.some(m => m.id === selected[index]) &&
+              <option value={selected[index]} disabled>{selected[index]}（已不可用）</option>}
+            {eligible.filter(m => !selected.includes(m.id) || m.id === selected[index]).map(m => (
+              <option key={m.id} value={m.id}>{m.id}</option>
+            ))}
+          </select>
+        ))}
+        <small style={{ color: "var(--text-muted)" }}>最多 3 个，按顺序尝试；仅普通文本，禁止转付费。</small>
+      </>}
+      <button className="btn btn-sm" disabled={disabled || busy || (enabled && !selected.length)}
+        onClick={() => void apply()}>保存换模设置</button>
+      <small style={{ color: "var(--text-muted)" }}>已保存：{item.fallback_models?.length ? item.fallback_models.join(" → ") : "关闭"}</small>
+    </div>
+  );
+}
+
 export function TokensPanel({
   jwt,
   me,
+  models,
   activeSecret,
   onSecretIssued,
   onRefresh,
@@ -175,6 +226,7 @@ export function TokensPanel({
                 <th>所属账号</th>
                 <th>已消耗 / 额度上限</th>
                 <th>状态</th>
+                <th>自动换模</th>
                 <th style={{ textAlign: "right" }}>操作</th>
               </tr>
             </thead>
@@ -196,6 +248,14 @@ export function TokensPanel({
                       )}
                     </td>
                     <td><span className="pill pill-ok">正常启用</span></td>
+                    <td><FallbackEditor key={`${k.id}:${(k.fallback_models ?? []).join(",")}`} item={k} models={models} disabled={busy || !authed}
+                      save={async (selected) => {
+                        try {
+                          await updateKeyFallback(jwt, k.id, selected);
+                          onToast("自动换模设置已保存");
+                          onRefresh();
+                        } catch (e) { onToast(`保存失败：${(e as Error).message}`); }
+                      }} /></td>
                     <td style={{ textAlign: "right" }}>
                       <button
                         className="btn btn-sm btn-danger"
@@ -210,7 +270,7 @@ export function TokensPanel({
               })}
               {keys.length === 0 && (
                 <tr>
-                  <td colSpan={5} style={{ textAlign: "center", color: "var(--text-muted)", padding: 24 }}>
+                  <td colSpan={6} style={{ textAlign: "center", color: "var(--text-muted)", padding: 24 }}>
                     {authed ? "暂无 API Key，点击上方「创建新令牌」秒级签发" : "请先登录以查看或签发 API Key"}
                   </td>
                 </tr>

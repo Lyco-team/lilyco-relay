@@ -3,6 +3,7 @@ use relay_core::{
     ChatToolChoice, ChatToolChoiceFunction, ChatToolChoiceMode, ChatToolChoiceName,
     ChatToolFunction, ChatToolKind, ContentPart, ImageUrlPart, ReasoningEffort, RelayError,
 };
+use relay_core::types::{ChatJsonSchema, ChatResponseFormat};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -234,16 +235,23 @@ impl AnthropicMsgReq {
                 "messages must be 1..256 items".into(),
             ));
         }
-        if self
-            .output_config
-            .as_ref()
-            .is_some_and(|config| config.format.is_some())
-        {
-            return Err(RelayError::InvalidInput(
-                "Anthropic output_config.format is not supported by the current upstream adapter"
-                    .into(),
-            ));
-        }
+        let response_format = self.output_config.as_ref()
+            .and_then(|config| config.format.as_ref())
+            .map(|format| {
+                if format.kind != "json_schema" {
+                    return Err(RelayError::InvalidInput(
+                        "unsupported Anthropic output format".into(),
+                    ));
+                }
+                Ok(ChatResponseFormat::JsonSchema {
+                    json_schema: ChatJsonSchema {
+                        name: "anthropic_output".into(),
+                        schema: format.schema.clone(),
+                        strict: true,
+                    },
+                })
+            })
+            .transpose()?;
 
         let mut messages = Vec::new();
         if let Some(system) = &self.system {
@@ -280,21 +288,7 @@ impl AnthropicMsgReq {
             .map(convert_tool)
             .collect::<Result<Vec<_>, _>>()?;
         let (tool_choice, parallel_tool_calls) = convert_tool_choice(self.tool_choice.as_ref());
-        let thinking_effort = self.thinking.as_ref().and_then(|thinking| match thinking {
-            AnthropicThinkingConfig::Enabled { .. } | AnthropicThinkingConfig::Adaptive { .. } => {
-                Some(ReasoningEffort::High)
-            }
-            AnthropicThinkingConfig::Disabled {} => None,
-        });
-        let reasoning_effort = self
-            .reasoning_effort
-            .clone()
-            .or_else(|| {
-                self.output_config
-                    .as_ref()
-                    .and_then(|config| config.effort.clone())
-            })
-            .or(thinking_effort);
+        let reasoning_effort = resolve_reasoning_effort(self);
 
         let request = ChatReq {
             model: self.model.clone(),
@@ -310,10 +304,41 @@ impl AnthropicMsgReq {
             reasoning_effort,
             parallel_tool_calls,
             stream_options: None,
+            response_format,
         };
         request.validate()?;
         Ok(request)
     }
+}
+
+/// Resolve the client's requested effort before channel-specific upstream filtering.
+/// Explicit Anthropic output_config.effort wins; enabled thinking budgets use CC Switch's
+/// documented 4k/16k buckets. Disabled thinking never enables upstream reasoning.
+fn resolve_reasoning_effort(request: &AnthropicMsgReq) -> Option<ReasoningEffort> {
+    if matches!(
+        &request.thinking,
+        Some(AnthropicThinkingConfig::Disabled {})
+    ) {
+        return None;
+    }
+    request
+        .output_config
+        .as_ref()
+        .and_then(|config| config.effort.clone())
+        .or_else(|| request.reasoning_effort.clone())
+        .or(match &request.thinking {
+            Some(AnthropicThinkingConfig::Adaptive { .. }) => Some(ReasoningEffort::Xhigh),
+            Some(AnthropicThinkingConfig::Enabled { budget_tokens }) => {
+                Some(if *budget_tokens < 4_000 {
+                    ReasoningEffort::Low
+                } else if *budget_tokens < 16_000 {
+                    ReasoningEffort::Medium
+                } else {
+                    ReasoningEffort::High
+                })
+            }
+            Some(AnthropicThinkingConfig::Disabled {}) | None => None,
+        })
 }
 
 fn convert_tool(tool: &AnthropicTool) -> Result<ChatTool, RelayError> {
@@ -644,6 +669,34 @@ mod tests {
     }
 
     #[test]
+    fn preserves_structured_output_schema_and_effort() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"value": {"type": "boolean"}},
+            "required": ["value"],
+            "additionalProperties": false
+        });
+        let request: AnthropicMsgReq = serde_json::from_value(serde_json::json!({
+            "model": "gemini-2.5-flash",
+            "max_tokens": 128,
+            "messages": [{"role": "user", "content": "Return a boolean object"}],
+            "output_config": {"effort": "low", "format": {"type": "json_schema", "schema": schema}}
+        })).expect("valid structured output request");
+        let chat = request.to_chat_req().expect("preserve structured output");
+        let wire = serde_json::to_value(&chat).expect("serialize");
+        assert_eq!(wire["response_format"]["type"], "json_schema");
+        assert_eq!(wire["response_format"]["json_schema"]["schema"], schema);
+        assert_eq!(wire["response_format"]["json_schema"]["strict"], true);
+        assert_eq!(wire["reasoning_effort"], "low");
+        let mut invalid = request.clone();
+        invalid.output_config.as_mut().unwrap().format.as_mut().unwrap().schema =
+            serde_json::json!(["not an object"]);
+        assert!(invalid.to_chat_req().is_err());
+        invalid.output_config.as_mut().unwrap().format.as_mut().unwrap().kind = "unknown".into();
+        assert!(invalid.to_chat_req().is_err());
+    }
+
+    #[test]
     fn maps_official_output_config_effort_and_thinking() {
         let raw = r#"{
             "model":"gemini-2.5-flash",
@@ -658,6 +711,58 @@ mod tests {
             chat.reasoning_effort,
             Some(ReasoningEffort::Xhigh)
         ));
+    }
+
+    #[test]
+    fn thinking_budget_maps_to_low_medium_and_high() {
+        for (budget, expected) in [
+            (3_999, ReasoningEffort::Low),
+            (4_000, ReasoningEffort::Medium),
+            (15_999, ReasoningEffort::Medium),
+            (16_000, ReasoningEffort::High),
+        ] {
+            let raw = serde_json::json!({
+                "model":"gemini-2.5-flash",
+                "max_tokens":1024,
+                "thinking":{"type":"enabled","budget_tokens":budget},
+                "messages":[{"role":"user","content":"hello"}]
+            });
+            let request: AnthropicMsgReq =
+                serde_json::from_value(raw).expect("valid budget request");
+            let chat = request.to_chat_req().expect("convert budget request");
+            assert!(matches!(
+                (&chat.reasoning_effort, expected),
+                (Some(ReasoningEffort::Low), ReasoningEffort::Low)
+                    | (Some(ReasoningEffort::Medium), ReasoningEffort::Medium)
+                    | (Some(ReasoningEffort::High), ReasoningEffort::High)
+            ));
+        }
+    }
+
+    #[test]
+    fn adaptive_defaults_to_xhigh_and_disabled_thinking_suppresses_effort() {
+        let adaptive: AnthropicMsgReq = serde_json::from_value(serde_json::json!({
+            "model":"gpt-6.2-astra",
+            "max_tokens":1024,
+            "thinking":{"type":"adaptive"},
+            "messages":[{"role":"user","content":"hello"}]
+        }))
+        .expect("valid adaptive request");
+        assert!(matches!(
+            adaptive.to_chat_req().unwrap().reasoning_effort,
+            Some(ReasoningEffort::Xhigh)
+        ));
+
+        let disabled: AnthropicMsgReq = serde_json::from_value(serde_json::json!({
+            "model":"gpt-6.2-astra",
+            "max_tokens":1024,
+            "thinking":{"type":"disabled"},
+            "output_config":{"effort":"high"},
+            "reasoning_effort":"max",
+            "messages":[{"role":"user","content":"hello"}]
+        }))
+        .expect("valid disabled request");
+        assert!(disabled.to_chat_req().unwrap().reasoning_effort.is_none());
     }
 
     #[test]

@@ -2,6 +2,7 @@ pub mod admin;
 pub mod chat;
 pub mod media;
 mod stream;
+mod fallback;
 
 pub use admin::*;
 pub use chat::*;

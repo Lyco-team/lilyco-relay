@@ -10,7 +10,7 @@ MIT 许可与版权：third_party/cc-switch/LICENSE。参考源码位于 ~/code/
 | providers/transform.rs、streaming.rs | 部分源码复用 | 已复用响应解包和结束原因映射；完整转换待移植 |
 | providers/responses_late_arguments.rs | 已移植核心及 17 项原测试，HTTP 已接入 | 适配 Relay 已有 SSE framing，保留上游修复；每请求状态隔离，4 MiB 累计工具帧上限，重排后序号连续 |
 | providers/transform_codex_chat.rs、streaming_codex_chat.rs | 已移植内核及原测试；HTTP 基础路径已接入 | 管理员显式选择 openai_chat；转换后执行严格 ChatReq 校验，受限 stateless 功能 |
-| providers/codex_chat_common.rs、inline_think.rs、claude_reasoning.rs、reasoning_bridge.rs | common、inline_think、reasoning_bridge 已移植；claude_reasoning 待评估 | Thinking 内核已具备部分能力，公开边界仍拒绝未验证签名与历史重放 |
+| providers/codex_chat_common.rs、inline_think.rs、claude_reasoning.rs、reasoning_bridge.rs | common、inline_think、reasoning_bridge 已移植；claude_reasoning effort 策略已保守适配 | Thinking 内核已具备部分能力，公开边界仍拒绝未验证签名与历史重放 |
 | providers/codex_chat_history.rs、codex_chat_tool_history.rs、codex_compaction.rs | 后两项已移植内核，历史持久化待移植 | 先解决租户、会话和历史存储隔离 |
 | providers/codex_responses_arguments.rs、codex_responses_sse.rs | SSE 内核已移植；arguments 待评估 | 审核重复 JSON 键策略、流式状态机 |
 | providers/transform_codex_anthropic.rs、streaming_codex_anthropic.rs、transform_responses.rs、streaming_responses.rs | 四个内核及原版测试已移植；双向 stateless HTTP 已接入 | anthropic_native 与 openai_responses 显式渠道；签名 Thinking 和真实渠道验收待完成 |
@@ -55,6 +55,16 @@ MIT 许可与版权：third_party/cc-switch/LICENSE。参考源码位于 ~/code/
 - gemini_openai routes Responses to the existing CC Switch Chat converter. No existing channel provider or model configuration needs rewriting. Native Responses channels remain unchanged.
 - Validate bounded client_metadata and prompt_cache_key as local-only hints; never forward them. Accept namespace function tool lists through the vendored converter, reject duplicate identities and unsupported tools. Allow the CLI default optional encrypted-content selector only with no requested reasoning effort and no encrypted history; never synthesize encrypted state. Unknown fields remain rejected.
 - Tests: 322 default workspace tests passed; separate ignored real Codex CLI smoke test passed against an isolated mock upstream and test ledger. Real provider quota, multi-turn tool use on dev, and full encrypted reasoning remain unverified.
+
+
+## Claude reasoning effort adaptation (2026-11-30)
+
+- Source reviewed: CC Switch claude_reasoning.rs and transform.rs::effort_from_thinking at pinned commit e716d8d831e4abe776574b09ad1fe927aa62c2d3 (MIT).
+- Adapted into relay-engine/src/reasoning.rs without importing desktop Provider/ProviderMeta, provider OAuth, or local settings state.
+- Anthropic effort precedence: explicit output_config.effort, observed top-level reasoning_effort compatibility alias, then thinking mode. Adaptive defaults to xhigh; enabled budgets map below 4,000 to low, 4,000–15,999 to medium, and 16,000+ to high. Explicit thinking disabled suppresses effort.
+- Upstream mapping is conservative: OpenAI o-series/GPT-5+/Grok-4.5+ receive allowlisted reasoning_effort; DeepSeek maps to low/high/max; OpenRouter uses reasoning.effort and clamps max to xhigh. Gemini, Kimi, Qwen, GLM, Llama, GPT-4 and unknown OpenAI-compatible routes do not receive guessed reasoning fields.
+- This is request-parameter routing only. It does not imply that upstream reasoning output can be represented as a valid Anthropic signed thinking block. AnthropicStream continues to reject unsigned reasoning output. reasoning_bridge.rs uses a CC Switch opaque carrier in the Anthropic signature slot and is deferred until Relay implements an explicit Responses ↔ Anthropic stateless history bridge with a documented compatibility contract.
+- Regression coverage: Anthropic budget tiers/disabled behavior; upstream field omission, DeepSeek/OpenRouter mappings, OpenAI family allowlist and max clamping; existing Claude tool-roundtrip and Anthropic SSE HTTP tests.
 
 ## Codex / Anthropic conversion core, stage 1
 
