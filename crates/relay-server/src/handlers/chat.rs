@@ -708,6 +708,118 @@ pub async fn api_gemini_v1beta(
     }
 }
 
+/// Native Google Gemini Decisions API passthrough (`POST /v1beta/decisions`).
+/// Validates strict request schema, enforces input-only zero-output credit estimation,
+/// and settles strictly against upstream `usage.total_input_tokens`.
+pub async fn api_gemini_decisions(
+    State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    axum::extract::Query(q): axum::extract::Query<GeminiKeyQuery>,
+    headers: HeaderMap,
+    Json(req): Json<relay_protocol::GeminiDecisionsReq>,
+) -> Response {
+    let ip = match client_ip_from(&st, peer, &headers) {
+        Ok(v) => v,
+        Err(e) => return st.err_response(&headers, e),
+    };
+    if let Err(e) = st.risk.check_ip(&ip) {
+        return st.err_response(&headers, e);
+    }
+    if let Err(e) = req.validate() {
+        return st.err_response(&headers, e);
+    }
+    let Some(raw_key) = extract_google_or_bearer_key(&headers, q.key.as_deref()) else {
+        st.risk.record_auth_failure(&ip);
+        return st.err_response(
+            &headers,
+            RelayError::Unauthorized("missing x-goog-api-key or bearer key".into()),
+        );
+    };
+    let model_id = req.model.trim();
+    let Some(model) = st.router.find_model(model_id) else {
+        return st.err_response(
+            &headers,
+            RelayError::ModelNotFound(format!("unknown model {model_id}")),
+        );
+    };
+    let verified = match st.ledger.verify_api_key(&raw_key, &model.id).await {
+        Ok(k) => k,
+        Err(e) => {
+            if matches!(e, RelayError::Unauthorized(_)) {
+                st.risk.record_auth_failure(&ip);
+            }
+            return st.err_response(&headers, e);
+        }
+    };
+    if let Err(e) = st.risk.check_key_ip_whitelist(&ip, &verified.allowed_ips) {
+        return st.err_response(&headers, e);
+    }
+    let policy = match st.ledger.get_user_policy(&verified.record.username).await {
+        Ok(p) => p,
+        Err(e) => return st.err_response(&headers, e),
+    };
+    if policy.banned {
+        return st.err_response(
+            &headers,
+            RelayError::Forbidden("account is suspended".into()),
+        );
+    }
+    let rate = PricingRate {
+        input_per_m: model.input_per_m,
+        output_per_m: model.output_per_m,
+        allow_free: model.allow_free,
+    };
+    let est_input_tokens = req.estimate_input_tokens();
+    let raw_est = if model.billing_mode == relay_core::BillingMode::Token {
+        rate.calculate_credits(TokenUsage {
+            prompt_tokens: est_input_tokens,
+            completion_tokens: 0,
+        })
+    } else {
+        model.compute_fixed_cost(1)
+    };
+    let est_hold = policy.apply_discount(raw_est);
+    if let Err(e) = st.risk.check_key_spend(&verified.record.id, est_hold) {
+        return st.err_response(&headers, e);
+    }
+    let hold = match st.ledger.pre_hold_paid(&verified.record, est_hold).await {
+        Ok(h) => h,
+        Err(e) => return st.err_response(&headers, e),
+    };
+    let pool = st
+        .ledger
+        .find_live_channels_with_owner(&model.id, &model.channel_id)
+        .await
+        .unwrap_or_default();
+    match st
+        .router
+        .call_gemini_decisions_with_pool(&model, &req, &pool)
+        .await
+    {
+        Ok(mut val) => {
+            let usage = relay_protocol::cc_switch::parse_usage(&val)
+                .map(|u| u.billing_usage())
+                .unwrap_or(TokenUsage {
+                    prompt_tokens: est_input_tokens,
+                    completion_tokens: 0,
+                });
+            let raw_actual = if model.billing_mode == relay_core::BillingMode::Token {
+                rate.calculate_credits(usage)
+            } else {
+                model.compute_fixed_cost(1)
+            };
+            let actual = policy.apply_discount(raw_actual);
+            let _ = st.ledger.settle_hold(&hold, &model.id, usage, actual).await;
+            super::stream::strip_upstream_cost(&mut val);
+            Json(val).into_response()
+        }
+        Err(e) => {
+            let _ = st.ledger.refund_hold(&hold, &model.id).await;
+            st.err_response(&headers, e)
+        }
+    }
+}
+
 
 
 pub async fn api_rerank(

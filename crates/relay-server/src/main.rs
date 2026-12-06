@@ -1606,4 +1606,353 @@ stream_max_retries = 0
             .unwrap();
         assert_eq!(r_locked.status(), 403);
     }
+
+    #[tokio::test]
+    async fn gemini_decisions_passthrough_billing_validation_and_scoped_429() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use axum::response::IntoResponse;
+        use serde_json::json;
+
+        let paid_hits = Arc::new(AtomicUsize::new(0));
+        let free_hits = Arc::new(AtomicUsize::new(0));
+        let sibling_hits = Arc::new(AtomicUsize::new(0));
+        let ph = paid_hits.clone();
+        let fh = free_hits.clone();
+        let sh = sibling_hits.clone();
+
+        let mock = axum::Router::new()
+            .route(
+                "/v1beta/decisions",
+                axum::routing::post(
+                    move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<serde_json::Value>| {
+                        let ph = ph.clone();
+                        let fh = fh.clone();
+                        async move {
+                            assert_eq!(body["model"], "gemini-decision-1");
+                            let key = headers
+                                .get("x-goog-api-key")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            if key == "free-upstream-key" {
+                                fh.fetch_add(1, Ordering::SeqCst);
+                                return axum::Json(json!({
+                                    "answers": {
+                                        "angry": { "type": "noul", "noul": 0.914, "confidence": 0.914 }
+                                    },
+                                    "usage": {
+                                        "total_tokens": 208,
+                                        "total_input_tokens": 208,
+                                        "total_output_tokens": 0
+                                    }
+                                }))
+                                .into_response();
+                            }
+                            assert_eq!(key, "paid-upstream-key");
+                            let hit = ph.fetch_add(1, Ordering::SeqCst);
+                            if hit == 1 {
+                                return (
+                                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                                    [("retry-after", "7")],
+                                    axum::Json(json!({"error": {"code": 429, "message": "rate limited"}})),
+                                )
+                                    .into_response();
+                            }
+                            axum::Json(json!({
+                                "answers": {
+                                    "dept": {
+                                        "type": "choice",
+                                        "choice": "billing",
+                                        "confidence": 0.992,
+                                        "probabilities": { "billing": 0.992, "other": 0.008 }
+                                    },
+                                    "angry": { "type": "noul", "noul": 0.914, "confidence": 0.914 },
+                                    "urgency": {
+                                        "type": "score",
+                                        "score": 1.503,
+                                        "confidence": 0.553,
+                                        "legend": { "0": "low", "1": "medium", "2": "high" }
+                                    }
+                                },
+                                "usage": {
+                                    "total_tokens": 400000,
+                                    "total_input_tokens": 400000,
+                                    "total_output_tokens": 0,
+                                    "estimated_cost_usd": 0.04
+                                }
+                            }))
+                            .into_response()
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/v1beta/models/gemini-2.5-flash:generateContent",
+                axum::routing::post(move || {
+                    let sh = sh.clone();
+                    async move {
+                        sh.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(json!({
+                            "candidates": [{"content": {"parts": [{"text": "sibling ok"}]}}],
+                            "usageMetadata": {"promptTokenCount": 10, "totalTokenCount": 15}
+                        }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap(); });
+
+        let ledger = RelayLedger::open(":memory:").await.unwrap();
+        ledger
+            .upsert_channel(&relay_core::ChannelUpsertReq {
+                id: "gemini-aistudio".into(),
+                provider: "gemini_openai".into(),
+                endpoint: relay_core::ChannelEndpoint {
+                    name: "Gemini Paid".into(),
+                    base_url: format!("{base}/v1beta/openai"),
+                    api_key: "paid-upstream-key".into(),
+                    policy: Default::default(),
+                },
+                routing: relay_core::ChannelRouting {
+                    models: vec!["gemini-decision-1".into(), "gemini-2.5-flash".into()],
+                    priority: 100,
+                    weight: 100,
+                    enabled: true,
+                },
+            })
+            .await
+            .unwrap();
+        ledger
+            .upsert_channel(&relay_core::ChannelUpsertReq {
+                id: "gemini-aistudio-free".into(),
+                provider: "gemini_openai".into(),
+                endpoint: relay_core::ChannelEndpoint {
+                    name: "Gemini Free".into(),
+                    base_url: format!("{base}/v1beta/openai"),
+                    api_key: "free-upstream-key".into(),
+                    policy: Default::default(),
+                },
+                routing: relay_core::ChannelRouting {
+                    models: vec!["free:gemini-decision-1".into()],
+                    priority: 95,
+                    weight: 95,
+                    enabled: true,
+                },
+            })
+            .await
+            .unwrap();
+
+        let models = vec![
+            ModelConfig {
+                id: "gemini-decision-1".into(),
+                channel_id: "gemini-aistudio".into(),
+                upstream_model: "gemini-decision-1".into(),
+                input_per_m: 5,
+                output_per_m: 0,
+                allow_free: false,
+                billing_mode: relay_core::BillingMode::Token,
+                unit_credits: 0,
+            },
+            ModelConfig {
+                id: "free:gemini-decision-1".into(),
+                channel_id: "gemini-aistudio-free".into(),
+                upstream_model: "gemini-decision-1".into(),
+                input_per_m: 0,
+                output_per_m: 0,
+                allow_free: true,
+                billing_mode: relay_core::BillingMode::Token,
+                unit_credits: 0,
+            },
+            ModelConfig {
+                id: "gemini-2.5-flash".into(),
+                channel_id: "gemini-aistudio".into(),
+                upstream_model: "gemini-2.5-flash".into(),
+                input_per_m: 10,
+                output_per_m: 40,
+                allow_free: false,
+                billing_mode: relay_core::BillingMode::Token,
+                unit_credits: 0,
+            },
+        ];
+
+        ledger.sync_portal_wallet("alice", 100).await.unwrap();
+        let (key, _) = ledger
+            .issue_key(
+                "alice",
+                &KeyIssueReq {
+                    name: "decisions-fixture".into(),
+                    quota_limit: 500,
+                    rpm_limit: 60,
+                    scope: KeyScope {
+                        allowed_models: vec![
+                            "gemini-decision-1".into(),
+                            "free:gemini-decision-1".into(),
+                            "gemini-2.5-flash".into(),
+                        ],
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .unwrap();
+
+        let cfg = fixture_gateway_config();
+        let state = AppState {
+            runtime: Arc::new(RuntimeBundle {
+                cfg: cfg.clone(),
+                i18n: I18nBundle::default(),
+                admin_key: "fixture-admin".into(),
+                portal_client: reqwest::Client::new(),
+            }),
+            risk: Arc::new(RiskEngine::new(&cfg.risk, &cfg.security)),
+            ledger: ledger.clone(),
+            router: Arc::new(UpstreamRouter::new(ModelsCatalog { channels: vec![], models }).unwrap()),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                build_app(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/v1beta/decisions");
+
+        // 1. Paid decision request with x-goog-api-key bills input-only tokens and strips upstream cost
+        let paid_body = json!({
+            "model": "gemini-decision-1",
+            "input": "My card was charged twice for the same order.",
+            "questions": {
+                "dept": {
+                    "type": "choice",
+                    "instructions": "Which team should handle this ticket?",
+                    "criteria": { "billing": "Payments/refunds", "other": "" }
+                },
+                "angry": { "type": "noul", "instructions": "Is the customer upset?" },
+                "urgency": {
+                    "type": "score",
+                    "instructions": "How urgent?",
+                    "criteria": ["low", "medium", "high"]
+                }
+            }
+        });
+        let r1 = client
+            .post(&url)
+            .header("x-goog-api-key", &key)
+            .json(&paid_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), 200);
+        let j1: serde_json::Value = r1.json().await.unwrap();
+        assert_eq!(j1["answers"]["dept"]["choice"], "billing");
+        assert!(j1["usage"].get("estimated_cost_usd").is_none());
+        assert_eq!(paid_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits, 98);
+        let usage_logs = ledger.list_usage("alice").await.unwrap();
+        assert_eq!(usage_logs[0].prompt_tokens, 400_000);
+        assert_eq!(usage_logs[0].completion_tokens, 0);
+        assert_eq!(usage_logs[0].credits_charged, 2);
+
+        // 2. Free alias rewrites upstream model to gemini-decision-1 and stays on free channel at 0 credits
+        let free_body = json!({
+            "model": "free:gemini-decision-1",
+            "input": "Package looks damaged.",
+            "questions": { "angry": { "type": "noul", "instructions": "Is the customer upset?" } }
+        });
+        let r2 = client
+            .post(&url)
+            .bearer_auth(&key)
+            .json(&free_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), 200);
+        assert_eq!(free_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(paid_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits, 98);
+
+        // 3. Zero-trust validation rejects unknown fields and bad score criteria before upstream
+        let r_unknown = client
+            .post(&url)
+            .header("x-goog-api-key", &key)
+            .json(&json!({
+                "model": "gemini-decision-1",
+                "input": "hello",
+                "questions": { "ok": { "type": "noul", "instructions": "Valid?" } },
+                "injected_field": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(r_unknown.status().is_client_error());
+
+        let r_bad_score = client
+            .post(&url)
+            .header("x-goog-api-key", &key)
+            .json(&json!({
+                "model": "gemini-decision-1",
+                "input": "hello",
+                "questions": {
+                    "urgency": {
+                        "type": "score",
+                        "instructions": "How urgent?",
+                        "criteria": { "0": "low", "1": "high" }
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bad_score.status(), 400);
+        assert_eq!(paid_hits.load(Ordering::SeqCst), 1);
+
+        // 4. Upstream 429 passes through Retry-After, refunds pre-hold, and cools only gemini-decision-1
+        let r_429 = client
+            .post(&url)
+            .header("x-goog-api-key", &key)
+            .json(&paid_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_429.status(), 429);
+        let delay = r_429.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert!((6..=7).contains(&delay), "unexpected delay={delay}");
+        let j_429: serde_json::Value = r_429.json().await.unwrap();
+        assert_eq!(j_429["code"], "upstream_rate_limited");
+        assert_eq!(paid_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits, 98);
+
+        // Cooled request short-circuits without hitting upstream again
+        let r_cooled = client
+            .post(&url)
+            .header("x-goog-api-key", &key)
+            .json(&paid_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_cooled.status(), 429);
+        assert_eq!(paid_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits, 98);
+
+        // Sibling model on the SAME gemini-aistudio channel still succeeds
+        let r_sibling = client
+            .post(format!("http://{addr}/v1beta/models/gemini-2.5-flash:generateContent"))
+            .header("x-goog-api-key", &key)
+            .json(&json!({"contents": [{"parts": [{"text": "hi"}]}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_sibling.status(), 200);
+        assert_eq!(sibling_hits.load(Ordering::SeqCst), 1);
+    }
 }

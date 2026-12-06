@@ -590,7 +590,7 @@ pub(super) fn strip_upstream_cost(value: &mut Value) {
     // Only protocol metadata, never recursively rewrite user tool arguments/content.
     for path in ["/usage", "/response/usage", "/data/usage"] {
         if let Some(usage) = value.pointer_mut(path).and_then(Value::as_object_mut) {
-            for key in ["cost", "cost_details", "upstream_inference_cost", "total_cost", "cost_usd"] { usage.remove(key); }
+            for key in ["cost", "cost_details", "upstream_inference_cost", "total_cost", "cost_usd", "estimated_cost_usd"] { usage.remove(key); }
         }
     }
 }

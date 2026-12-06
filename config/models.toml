@@ -220,6 +220,22 @@ input_per_m = 0
 output_per_m = 0
 allow_free = true
 
+[[models]]
+id = "gemini-decision-1"
+channel_id = "gemini-aistudio"
+upstream_model = "gemini-decision-1"
+input_per_m = 5
+output_per_m = 0
+allow_free = false
+
+[[models]]
+id = "free:gemini-decision-1"
+channel_id = "gemini-aistudio-free"
+upstream_model = "gemini-decision-1"
+input_per_m = 0
+output_per_m = 0
+allow_free = true
+
 # === Anthropic Claude 全系列 ===
 
 [[models]]
