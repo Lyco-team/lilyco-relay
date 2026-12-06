@@ -40,6 +40,7 @@ jobs:
   cross-platform-zigbuild:
     needs: test-and-lint
     strategy:
+      fail-fast: false
       matrix:
         target:
           - x86_64-unknown-linux-musl
@@ -64,6 +65,8 @@ jobs:
       - run: cargo binstall -y cargo-zigbuild
       - name: Build ${{ matrix.target }}
         working-directory: lilyco-safe
+        env:
+          TARGET_CFLAGS: -Wno-error=date-time
         run: cargo zigbuild --release --locked --target ${{ matrix.target }} -p relay-server
 
   wasm-core-check:
