@@ -47,7 +47,10 @@ impl ClaudeGeminiBridge {
         let chat = typed.to_chat_req()?;
         chat.validate()?;
         if typed.top_k.is_some()
-            || typed.output_config.is_some()
+            || typed
+                .output_config
+                .as_ref()
+                .is_some_and(|config| config.effort.is_some())
             || typed.reasoning_effort.is_some()
             || body
                 .get("thinking")
@@ -70,6 +73,21 @@ impl ClaudeGeminiBridge {
                 != Some(0)
         {
             return Err(invalid());
+        }
+        if let Some(relay_core::types::ChatResponseFormat::JsonSchema { json_schema }) =
+            &chat.response_format
+        {
+            // Do not combine tools and constrained JSON output without a
+            // verified provider capability contract. Preserve the schema exactly.
+            if !typed.tools.is_empty() || chat.tool_choice.is_some() {
+                return Err(invalid());
+            }
+            let config = converted
+                .get_mut("generationConfig")
+                .and_then(Value::as_object_mut)
+                .ok_or_else(invalid)?;
+            config.insert("responseMimeType".into(), "application/json".into());
+            config.insert("responseJsonSchema".into(), json_schema.schema.clone());
         }
         let tools = converted
             .pointer("/tools/0/functionDeclarations")
@@ -347,6 +365,27 @@ mod tests {
             json!({"input_tokens":15,"output_tokens":8,"cache_read_input_tokens":5})
         );
         assert!(ClaudeGeminiBridge::anthropic_usage(&json!({})).is_null());
+    }
+
+    #[test]
+    fn native_structured_output_preserves_explicit_schema() {
+        let schema = json!({"type":"object","properties":{"label":{"type":"string"}},
+            "required":["label"],"additionalProperties":false});
+        let mut body = json!({"model":"alias","max_tokens":128,"stream":true,
+            "messages":[{"role":"user","content":"Return a label"}],
+            "output_config":{"format":{"type":"json_schema","schema":schema}}});
+
+        let (mapped, _) = ClaudeGeminiBridge::prepare(&body, "gemini-2.5-flash").unwrap();
+        assert_eq!(
+            mapped["generationConfig"]["responseMimeType"],
+            "application/json"
+        );
+        assert_eq!(mapped["generationConfig"]["responseJsonSchema"], schema);
+        body["tools"] = json!([{"name":"read","input_schema":{"type":"object"}}]);
+        assert!(ClaudeGeminiBridge::prepare(&body, "gemini-2.5-flash").is_err());
+        body.as_object_mut().unwrap().remove("tools");
+        body["output_config"]["effort"] = json!("high");
+        assert!(ClaudeGeminiBridge::prepare(&body, "gemini-2.5-flash").is_err());
     }
 
     #[test]

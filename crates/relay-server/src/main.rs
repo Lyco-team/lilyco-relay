@@ -188,6 +188,15 @@ mod tests {
         );
         let mock = mock.route("/responses", post(|axum::Json(request): axum::Json<serde_json::Value>| async move {
             assert_eq!(request["model"], "gemini-2.5-flash");
+            if request["input"].to_string().contains("native-schema-fixture") {
+                use serde_json::json;
+                assert_eq!(request["text"]["format"],json!({"type":"json_schema","name":"anthropic_output","strict":true,
+                    "schema":{"type":"object","properties":{"label":{"type":"string"}},"required":["label"],"additionalProperties":false}}));
+                assert_eq!(request["store"],false);
+                return axum::Json(json!({"id":"resp_schema","model":"gemini-2.5-flash","object":"response","status":"completed",
+                    "output":[{"id":"msg_schema","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"{\"label\":\"fixture\"}","annotations":[]}]}],
+                    "usage":{"input_tokens":12,"output_tokens":8}})).into_response();
+            }
             if request["input"].is_array() && request["input"].to_string().contains("claude-reverse-fixture") {
                 use serde_json::json;
                 assert_eq!(request["store"],false);
@@ -290,6 +299,12 @@ mod tests {
             use serde_json::json;
             assert_eq!(headers["x-goog-api-key"],"test-only-upstream");
             assert!(headers.get("authorization").is_none());
+            if req["contents"].to_string().contains("native-schema-fixture") {
+                assert_eq!(req["generationConfig"]["responseMimeType"],"application/json");
+                assert_eq!(req["generationConfig"]["responseJsonSchema"],json!({"type":"object","properties":{"label":{"type":"string"}},"required":["label"],"additionalProperties":false}));
+                assert_eq!(method,"gemini-2.5-flash:generateContent");
+                return axum::Json(json!({"responseId":"gemini_schema","modelVersion":"gemini-2.5-flash","candidates":[{"content":{"role":"model","parts":[{"text":"{\"label\":\"fixture\"}"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"totalTokenCount":20,"candidatesTokenCount":8}})).into_response();
+            }
             assert_eq!(req["generationConfig"]["maxOutputTokens"],512);
             let name=req["tools"][0]["functionDeclarations"][0]["name"].as_str().unwrap();
             assert!(matches!(name,"read_file"|"fixture__read_file"));
@@ -376,6 +391,7 @@ mod tests {
                 allow_free: false,
                 billing_mode: relay_core::BillingMode::Token,
                 unit_credits: 0,
+                capabilities: Vec::new(),
             }],
         };
 
@@ -520,6 +536,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_structured_output_reaches_upstream_and_settles_once() {
+        use serde_json::json;
+        for provider in ["gemini_native","openai_responses"] {
+            let (addr,ledger,key)=spawn_test_relay_with_provider(provider,"gemini-2.5-flash").await;
+            let response=reqwest::Client::new().post(format!("http://{addr}/v1/messages"))
+                .header("x-api-key",&key).json(&json!({
+                    "model":"gemini-2.5-flash","max_tokens":128,
+                    "messages":[{"role":"user","content":"native-schema-fixture"}],
+                    "output_config":{"format":{"type":"json_schema","schema":{
+                        "type":"object","properties":{"label":{"type":"string"}},"required":["label"],"additionalProperties":false
+                    }}}
+                })).send().await.unwrap();
+            assert_eq!(response.status(),200,"{provider}");
+            let body:serde_json::Value=response.json().await.unwrap();
+            let text=body["content"][0]["text"].as_str().unwrap();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(text).unwrap(),json!({"label":"fixture"}));
+            assert_eq!(ledger.dashboard_stats().await.unwrap().total_requests,1);
+            assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,99);
+        }
+    }
+
+    #[tokio::test]
     async fn anthropic_structured_output_reaches_chat_upstream() {
         let (addr, ledger, key) =
             spawn_test_relay_with_provider("gemini_openai", "gemini-2.5-flash").await;
@@ -595,7 +633,9 @@ mod tests {
                     _ => (axum::http::StatusCode::UNAUTHORIZED, axum::Json(json!({"ok":false}))).into_response(),
                 }
             }))
-            .route("/primary/chat/completions", post(|| async { axum::http::StatusCode::TOO_MANY_REQUESTS }))
+            .route("/primary/chat/completions", post(|| async {
+                (axum::http::StatusCode::TOO_MANY_REQUESTS, [("retry-after", "120")])
+            }))
             .route("/backup/chat/completions", post(move |axum::Json(body): axum::Json<serde_json::Value>| {
                 let count = count.clone();
                 async move {
@@ -626,7 +666,7 @@ mod tests {
                 routing:relay_core::ChannelRouting{models:vec![model.clone()],priority:100,weight:100,enabled:true}
             }).await.unwrap();
             models.push(ModelConfig{id:model,channel_id:id.into(),upstream_model:upstream.into(),
-                input_per_m:0,output_per_m:0,allow_free:true,billing_mode:relay_core::BillingMode::Token,unit_credits:0});
+                input_per_m:0,output_per_m:0,allow_free:true,billing_mode:relay_core::BillingMode::Token,unit_credits:0,capabilities:Vec::new()});
         }
         ledger.sync_portal_wallet("alice",100).await.unwrap();
         let (key, _) = ledger.issue_key("alice",&KeyIssueReq{name:"fallback-fixture".into(),quota_limit:100,rpm_limit:60,
@@ -647,6 +687,160 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upstream_backoff_reports_remaining_delay_without_charging() {
+        for first_stream in [false, true] {
+            let (addr,ledger,key,calls)=free_fallback_fixture().await;
+            let url=format!("http://{addr}/v1/chat/completions");
+            let client=reqwest::Client::new();
+            for stream in [first_stream,!first_stream,first_stream] {
+                let request=serde_json::json!({"model":"free:primary","stream":stream,"messages":[{"role":"user","content":"fixture"}]});
+                let resp=client.post(&url).bearer_auth(&key).json(&request).send().await.unwrap();
+                assert_eq!(resp.status(),429);
+                let delay=resp.headers()["retry-after"].to_str().unwrap().parse::<u64>().unwrap();
+                assert!((115..=120).contains(&delay),"{delay}");
+                let body:serde_json::Value=resp.json().await.unwrap();
+                assert_eq!(body["code"],"upstream_rate_limited");
+            }
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst),0);
+            assert_eq!(ledger.dashboard_stats().await.unwrap().total_requests,3);
+            assert_eq!(ledger.dashboard_stats().await.unwrap().total_credits_charged,0);
+            assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,100);
+        }
+    }
+
+    #[tokio::test]
+    async fn model_scoped_429_passthrough_does_not_block_sibling_model_on_same_channel() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use serde_json::json;
+        let hits_a = Arc::new(AtomicUsize::new(0));
+        let hits_b = Arc::new(AtomicUsize::new(0));
+        let count_a = hits_a.clone();
+        let count_b = hits_b.clone();
+        let mock = Router::new()
+            .route("/shared/chat/completions", post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let count_a = count_a.clone();
+                let count_b = count_b.clone();
+                async move {
+                    if body["model"] == "upstream-a" {
+                        count_a.fetch_add(1, Ordering::SeqCst);
+                        return (axum::http::StatusCode::TOO_MANY_REQUESTS, [("retry-after", "5")]).into_response();
+                    }
+                    assert_eq!(body["model"], "upstream-b");
+                    count_b.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({
+                        "id": "fixture-b",
+                        "model": "upstream-b",
+                        "choices": [{"message": {"role": "assistant", "content": "sibling ok"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 4}
+                    })).into_response()
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap(); });
+
+        let ledger = RelayLedger::open(":memory:").await.unwrap();
+        ledger.upsert_channel(&relay_core::ChannelUpsertReq {
+            id: "shared-free".into(),
+            provider: "gemini_openai".into(),
+            endpoint: relay_core::ChannelEndpoint {
+                name: "shared-free".into(),
+                base_url: format!("{base}/shared"),
+                api_key: "fixture-only".into(),
+                policy: Default::default(),
+            },
+            routing: relay_core::ChannelRouting {
+                models: vec!["free:model-a".into(), "free:model-b".into()],
+                priority: 100,
+                weight: 100,
+                enabled: true,
+            },
+        }).await.unwrap();
+        let models = vec![
+            ModelConfig {
+                id: "free:model-a".into(),
+                channel_id: "shared-free".into(),
+                upstream_model: "upstream-a".into(),
+                input_per_m: 0,
+                output_per_m: 0,
+                allow_free: true,
+                billing_mode: relay_core::BillingMode::Token,
+                unit_credits: 0,
+                capabilities: Vec::new(),
+            },
+            ModelConfig {
+                id: "free:model-b".into(),
+                channel_id: "shared-free".into(),
+                upstream_model: "upstream-b".into(),
+                input_per_m: 0,
+                output_per_m: 0,
+                allow_free: true,
+                billing_mode: relay_core::BillingMode::Token,
+                unit_credits: 0,
+                capabilities: Vec::new(),
+            },
+        ];
+        ledger.sync_portal_wallet("alice", 100).await.unwrap();
+        let (key, _) = ledger.issue_key("alice", &KeyIssueReq {
+            name: "scoped-cooldown-fixture".into(),
+            quota_limit: 100,
+            rpm_limit: 60,
+            scope: KeyScope {
+                allowed_models: vec!["free:model-a".into(), "free:model-b".into()],
+                ..Default::default()
+            },
+        }).await.unwrap();
+        let cfg = fixture_gateway_config();
+        let state = AppState {
+            runtime: Arc::new(RuntimeBundle {
+                cfg: cfg.clone(),
+                i18n: I18nBundle::default(),
+                admin_key: "fixture-admin".into(),
+                portal_client: reqwest::Client::new(),
+            }),
+            risk: Arc::new(RiskEngine::new(&cfg.risk, &cfg.security)),
+            ledger: ledger.clone(),
+            router: Arc::new(UpstreamRouter::new(ModelsCatalog { channels: vec![], models }).unwrap()),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, build_app(state).into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/v1/chat/completions");
+
+        // 1. First request to free:model-a hits upstream 429 with Retry-After: 5
+        let req_a = json!({"model": "free:model-a", "stream": true, "messages": [{"role": "user", "content": "hi"}]});
+        let resp1 = client.post(&url).bearer_auth(&key).json(&req_a).send().await.unwrap();
+        assert_eq!(resp1.status(), 429);
+        let delay1 = resp1.headers()["retry-after"].to_str().unwrap().parse::<u64>().unwrap();
+        assert!((4..=5).contains(&delay1), "unexpected delay1={delay1}");
+        let body1: serde_json::Value = resp1.json().await.unwrap();
+        assert_eq!(body1["code"], "upstream_rate_limited");
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+
+        // 2. Second request to free:model-a is short-circuited locally without re-hitting upstream
+        let resp2 = client.post(&url).bearer_auth(&key).json(&req_a).send().await.unwrap();
+        assert_eq!(resp2.status(), 429);
+        let delay2 = resp2.headers()["retry-after"].to_str().unwrap().parse::<u64>().unwrap();
+        assert!((1..=5).contains(&delay2), "unexpected delay2={delay2}");
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+
+        // 3. Sibling model free:model-b on the SAME channel still succeeds with 200 OK
+        let req_b = json!({"model": "free:model-b", "messages": [{"role": "user", "content": "hi"}]});
+        let resp3 = client.post(&url).bearer_auth(&key).json(&req_b).send().await.unwrap();
+        assert_eq!(resp3.status(), 200);
+        let body3: serde_json::Value = resp3.json().await.unwrap();
+        assert_eq!(body3["choices"][0]["message"]["content"], "sibling ok");
+        assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+
+        assert_eq!(ledger.dashboard_stats().await.unwrap().total_credits_charged, 0);
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits, 100);
+    }
+
+    #[tokio::test]
     async fn free_fallback_default_disabled_then_explicit_opt_in() {
         use std::sync::atomic::Ordering;
         use serde_json::json;
@@ -657,7 +851,8 @@ mod tests {
         let record=ledger.verify_api_key(&key,"free:primary").await.unwrap().record;
         assert!(record.fallback_models.is_empty());
         let resp=client.post(&url).bearer_auth(&key).json(&request).send().await.unwrap();
-        assert_eq!(resp.status(),502);
+        assert_eq!(resp.status(),429);
+        assert!(resp.headers().contains_key("retry-after"));
         assert_eq!(calls.load(Ordering::SeqCst),0);
         let policy=relay_core::KeyFallbackReq{models:vec!["free:backup".into()]};
         assert!(ledger.set_key_fallback("bob",&record.id,&policy).await.is_err());
@@ -682,6 +877,222 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn capability_aware_availability_first_failover_supports_tools_and_json_schema() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use relay_core::ModelCapability;
+        use serde_json::json;
+
+        let plain_calls = Arc::new(AtomicUsize::new(0));
+        let cooled_calls = Arc::new(AtomicUsize::new(0));
+        let healthy_calls = Arc::new(AtomicUsize::new(0));
+        let plain_count = plain_calls.clone();
+        let cooled_count = cooled_calls.clone();
+        let healthy_count = healthy_calls.clone();
+
+        let mock = Router::new()
+            .route("/primary/chat/completions", post(|| async {
+                (axum::http::StatusCode::TOO_MANY_REQUESTS, [("retry-after", "30")])
+            }))
+            .route("/plain/chat/completions", post(move || {
+                let count = plain_count.clone();
+                async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                }
+            }))
+            .route("/cooled-capable/chat/completions", post(move || {
+                let count = cooled_count.clone();
+                async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    (axum::http::StatusCode::TOO_MANY_REQUESTS, [("retry-after", "60")])
+                }
+            }))
+            .route("/healthy-capable/chat/completions", post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let count = healthy_count.clone();
+                async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(body["model"], "healthy-capable-upstream");
+                    if !body["tools"].as_array().is_none_or(Vec::is_empty) {
+                        if body["stream"] == true {
+                            let frames = [
+                                json!({"id":"cap-1","model":"healthy-capable-upstream","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{"path":"src/main.rs"}"}}]},"finish_reason":"tool_calls"}]}),
+                                json!({"choices":[],"usage":{"prompt_tokens":18,"completion_tokens":9}}),
+                            ];
+                            let wire = frames.iter().map(|v| format!("data: {v}\n\n")).collect::<String>() + "data: [DONE]\n\n";
+                            return ([("content-type", "text/event-stream")], wire).into_response();
+                        }
+                        return axum::Json(json!({
+                            "id": "cap-tool",
+                            "model": "healthy-capable-upstream",
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": null,
+                                    "tool_calls": [{
+                                        "id": "call_1",
+                                        "type": "function",
+                                        "function": {"name": "read_file", "arguments": "{"path":"src/main.rs"}"}
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }],
+                            "usage": {"prompt_tokens": 18, "completion_tokens": 9}
+                        })).into_response();
+                    }
+                    assert_eq!(body["response_format"]["type"], "json_schema");
+                    axum::Json(json!({
+                        "id": "cap-schema",
+                        "model": "healthy-capable-upstream",
+                        "choices": [{
+                            "message": {"role": "assistant", "content": "{"ok":true,"reason":"done"}"},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 14, "completion_tokens": 7}
+                    })).into_response()
+                }
+            }));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap(); });
+
+        let ledger = RelayLedger::open(":memory:").await.unwrap();
+        let specs = [
+            ("primary", "/primary", "primary-upstream", vec![ModelCapability::Tools, ModelCapability::JsonSchema]),
+            ("plain", "/plain", "plain-upstream", vec![]),
+            ("cooled-capable", "/cooled-capable", "cooled-capable-upstream", vec![ModelCapability::Tools, ModelCapability::JsonSchema]),
+            ("healthy-capable", "/healthy-capable", "healthy-capable-upstream", vec![ModelCapability::Tools, ModelCapability::JsonSchema]),
+        ];
+        let mut models = Vec::new();
+        for (id, path, upstream, caps) in specs {
+            let model_id = format!("free:{id}");
+            ledger.upsert_channel(&relay_core::ChannelUpsertReq {
+                id: id.into(),
+                provider: "openai_compat".into(),
+                endpoint: relay_core::ChannelEndpoint {
+                    name: id.into(),
+                    base_url: format!("{base}{path}"),
+                    api_key: "fixture-only".into(),
+                    policy: Default::default(),
+                },
+                routing: relay_core::ChannelRouting {
+                    models: vec![model_id.clone()],
+                    priority: 100,
+                    weight: 100,
+                    enabled: true,
+                },
+            }).await.unwrap();
+            models.push(ModelConfig {
+                id: model_id,
+                channel_id: id.into(),
+                upstream_model: upstream.into(),
+                input_per_m: 0,
+                output_per_m: 0,
+                allow_free: true,
+                billing_mode: relay_core::BillingMode::Token,
+                unit_credits: 0,
+                capabilities: caps,
+            });
+        }
+
+        ledger.sync_portal_wallet("alice", 100).await.unwrap();
+        let allowed = vec![
+            "free:primary".into(),
+            "free:plain".into(),
+            "free:cooled-capable".into(),
+            "free:healthy-capable".into(),
+        ];
+        let (key, rec) = ledger.issue_key("alice", &KeyIssueReq {
+            name: "cap-failover".into(),
+            quota_limit: 100,
+            rpm_limit: 120,
+            scope: KeyScope { allowed_models: allowed, ..Default::default() },
+        }).await.unwrap();
+        ledger.set_key_fallback("alice", &rec.id, &relay_core::KeyFallbackReq {
+            models: vec![
+                "free:plain".into(),
+                "free:cooled-capable".into(),
+                "free:healthy-capable".into(),
+            ],
+        }).await.unwrap();
+
+        let cfg = fixture_gateway_config();
+        let state = AppState {
+            runtime: Arc::new(RuntimeBundle {
+                cfg: cfg.clone(),
+                i18n: I18nBundle::default(),
+                admin_key: "fixture-admin".into(),
+                portal_client: reqwest::Client::new(),
+            }),
+            risk: Arc::new(RiskEngine::new(&cfg.risk, &cfg.security)),
+            ledger: ledger.clone(),
+            router: Arc::new(UpstreamRouter::new(ModelsCatalog { channels: vec![], models }).unwrap()),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, build_app(state).into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let anthropic_url = format!("http://{addr}/v1/messages");
+
+        // 1. Anthropic Messages request with tools: primary 429 -> skips `free:plain` (no Tools cap) ->
+        //    tries `free:cooled-capable` (429, marks cooled) -> fails over to `free:healthy-capable` (200 tool_use)
+        let tool_req = json!({
+            "model": "free:primary",
+            "max_tokens": 256,
+            "messages": [{"role": "user", "content": "read main.rs"}],
+            "tools": [{"name": "read_file", "description": "Read a file", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}}]
+        });
+        let resp1 = client.post(&anthropic_url).bearer_auth(&key).json(&tool_req).send().await.unwrap();
+        assert_eq!(resp1.status(), 200);
+        let body1: serde_json::Value = resp1.json().await.unwrap();
+        assert_eq!(body1["stop_reason"], "tool_use");
+        assert_eq!(body1["content"][0]["type"], "tool_use");
+        assert_eq!(body1["content"][0]["name"], "read_file");
+        assert_eq!(plain_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(cooled_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(healthy_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Streaming Anthropic Messages request with tools + JSON Schema:
+        //    Availability-first ordering puts `free:healthy-capable` BEFORE `free:cooled-capable`,
+        //    so `cooled_calls` stays 1 (not re-hit while cooling down)!
+        let stream_req = json!({
+            "model": "free:primary",
+            "max_tokens": 256,
+            "stream": true,
+            "messages": [{"role": "user", "content": "read main.rs"}],
+            "tools": [{"name": "read_file", "description": "Read a file", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}}],
+            "output_config": {"format": {"type": "json_schema", "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}}}
+        });
+        let resp2 = client.post(&anthropic_url).bearer_auth(&key).json(&stream_req).send().await.unwrap();
+        assert_eq!(resp2.status(), 200);
+        let wire = resp2.text().await.unwrap();
+        assert!(wire.contains("tool_use") && wire.contains("read_file"), "{wire}");
+        assert_eq!(cooled_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(healthy_calls.load(Ordering::SeqCst), 2);
+
+        // 3. Non-streaming JSON Schema request (Claude Code Goal Stop hook shape):
+        let schema_req = json!({
+            "model": "free:primary",
+            "max_tokens": 128,
+            "messages": [{"role": "user", "content": "Evaluate goal"}],
+            "output_config": {"format": {"type": "json_schema", "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}, "reason": {"type": "string"}}, "required": ["ok", "reason"]}}}
+        });
+        let resp3 = client.post(&anthropic_url).bearer_auth(&key).json(&schema_req).send().await.unwrap();
+        assert_eq!(resp3.status(), 200);
+        let body3: serde_json::Value = resp3.json().await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(body3["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed, json!({"ok": true, "reason": "done"}));
+        assert_eq!(cooled_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(healthy_calls.load(Ordering::SeqCst), 3);
+
+        assert_eq!(ledger.dashboard_stats().await.unwrap().total_credits_charged, 0);
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits, 100);
+    }
+
+    #[tokio::test]
     async fn free_fallback_stream_and_structured_request_boundary() {
         use std::sync::atomic::Ordering;
         use serde_json::json;
@@ -693,7 +1104,8 @@ mod tests {
         let mut request=json!({"model":"free:primary","stream":true,"messages":[{"role":"user","content":"fixture"}]});
         request["response_format"]=json!({"type":"json_schema","json_schema":{"name":"fixture","schema":{"type":"object"},"strict":true}});
         let resp=client.post(&url).bearer_auth(&key).json(&request).send().await.unwrap();
-        assert_eq!(resp.status(),502);
+        assert_eq!(resp.status(),429);
+        assert!(resp.headers().contains_key("retry-after"));
         assert_eq!(calls.load(Ordering::SeqCst),0);
         request.as_object_mut().unwrap().remove("response_format");
         let resp=client.post(&url).bearer_auth(&key).json(&request).send().await.unwrap();
@@ -769,7 +1181,7 @@ mod tests {
         let pool=db.find_live_channels("free:fixture").await.unwrap();
         assert_eq!(pool.len(),2);
         let model=ModelConfig{id:"free:fixture".into(),channel_id:"owner".into(),upstream_model:"fixture".into(),
-            input_per_m:0,output_per_m:0,allow_free:true,billing_mode:relay_core::BillingMode::Token,unit_credits:0};
+            input_per_m:0,output_per_m:0,allow_free:true,billing_mode:relay_core::BillingMode::Token,unit_credits:0,capabilities:Vec::new()};
         let router=UpstreamRouter::new(ModelsCatalog{channels:vec![],models:vec![model.clone()]}).unwrap();
         let req:relay_core::ChatReq=serde_json::from_value(serde_json::json!({"model":"free:fixture","stream":true,
             "messages":[{"role":"user","content":"fixture"}]})).unwrap();

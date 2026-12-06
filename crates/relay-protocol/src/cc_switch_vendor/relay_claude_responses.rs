@@ -50,7 +50,10 @@ impl ClaudeResponsesBridge {
             || typed.top_k.is_some()
             || !typed.stop_sequences.is_empty()
             || typed.reasoning_effort.is_some()
-            || typed.output_config.is_some()
+            || typed
+                .output_config
+                .as_ref()
+                .is_some_and(|config| config.effort.is_some())
             || body
                 .get("thinking")
                 .is_some_and(|v| !v.is_null() && v["type"] != "disabled")
@@ -66,6 +69,16 @@ impl ClaudeResponsesBridge {
         // No persistence or cross-user cache identifiers on the relay.
         result["store"] = false.into();
         result["stream"] = typed.stream.into();
+        if let Some(relay_core::types::ChatResponseFormat::JsonSchema { json_schema }) =
+            &chat.response_format
+        {
+            result["text"] = serde_json::json!({"format": {
+                "type": "json_schema",
+                "name": json_schema.name,
+                "schema": json_schema.schema,
+                "strict": json_schema.strict,
+            }});
+        }
         let tools = result["tools"].as_array().map_or(0, Vec::len);
         if tools != typed.tools.len() {
             return Err(invalid());
@@ -236,6 +249,27 @@ impl ClaudeResponsesStream {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn native_structured_output_preserves_explicit_schema() {
+        let schema = json!({"type":"object","properties":{"label":{"type":"string"}},
+            "required":["label"],"additionalProperties":false});
+        let mut body = json!({"model":"alias","max_tokens":128,"stream":true,
+            "messages":[{"role":"user","content":"Return a label"}],
+            "output_config":{"format":{"type":"json_schema","schema":schema}}});
+
+        let mapped = ClaudeResponsesBridge::prepare(&body, "gpt-5").unwrap();
+        assert_eq!(
+            mapped["text"]["format"],
+            json!({
+                "type":"json_schema","name":"anthropic_output","strict":true,"schema":schema
+            })
+        );
+        assert_eq!(mapped["store"], false);
+        assert_eq!(mapped["stream"], true);
+        body["output_config"]["effort"] = json!("high");
+        assert!(ClaudeResponsesBridge::prepare(&body, "gpt-5").is_err());
+    }
+
     #[test]
     fn stateless_reverse_preserves_tools_and_rejects_state() {
         let body = json!({"model":"alias","max_tokens":512,"messages":[{"role":"user","content":"read"}],

@@ -1,4 +1,5 @@
 pub mod handlers;
+pub mod private_gateway;
 pub mod handlers_compat;
 mod model_companies;
 pub mod state;

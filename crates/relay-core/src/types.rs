@@ -618,8 +618,8 @@ pub struct KeyFallbackReq {
 
 impl KeyFallbackReq {
     pub fn validate(&self) -> Result<(), RelayError> {
-        if self.models.len() > 3 {
-            return Err(RelayError::InvalidInput("at most three fallback models".into()));
+        if self.models.len() > 4 {
+            return Err(RelayError::InvalidInput("at most four fallback models".into()));
         }
         let mut seen = std::collections::HashSet::new();
         for model in &self.models {
