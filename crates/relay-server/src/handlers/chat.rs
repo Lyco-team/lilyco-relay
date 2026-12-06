@@ -67,18 +67,21 @@ where
     let (ip, headers) = client;
     st.risk.check_ip(ip)?;
     req.validate()?;
-    let raw_key = AppState::extract_bearer(headers).ok_or_else(|| {
-        st.risk.record_auth_failure(ip);
-        RelayError::Unauthorized("missing bearer api key".into())
-    })?;
+    let raw_key = AppState::extract_bearer(headers)
+        .ok_or_else(|| RelayError::Unauthorized("missing bearer api key".into()))?;
     let model = st
         .router
         .find_model(&req.model)
         .ok_or_else(|| RelayError::ModelNotFound(format!("unknown model {}", req.model)))?;
     let verified = match st.ledger.verify_api_key(&raw_key, &model.id).await {
-        Ok(k) => k,
+        Ok(k) => {
+            st.risk.record_auth_success(ip);
+            k
+        }
         Err(e) => {
-            st.risk.record_auth_failure(ip);
+            if matches!(e, RelayError::Unauthorized(_)) {
+                st.risk.record_auth_failure(ip);
+            }
             return Err(e);
         }
     };
@@ -169,18 +172,21 @@ async fn reserve_chat_pipeline(
 ) -> Result<(relay_core::ModelConfig, BillingGuard), RelayError> {
     st.risk.check_ip(ip)?;
     req.validate()?;
-    let raw_key = AppState::extract_bearer(headers).ok_or_else(|| {
-        st.risk.record_auth_failure(ip);
-        RelayError::Unauthorized("missing bearer api key".into())
-    })?;
+    let raw_key = AppState::extract_bearer(headers)
+        .ok_or_else(|| RelayError::Unauthorized("missing bearer api key".into()))?;
     let model = st
         .router
         .find_model(&req.model)
         .ok_or_else(|| RelayError::ModelNotFound(format!("unknown model {}", req.model)))?;
     let verified = match st.ledger.verify_api_key(&raw_key, &model.id).await {
-        Ok(k) => k,
+        Ok(k) => {
+            st.risk.record_auth_success(ip);
+            k
+        }
         Err(e) => {
-            st.risk.record_auth_failure(ip);
+            if matches!(e, RelayError::Unauthorized(_)) {
+                st.risk.record_auth_failure(ip);
+            }
             return Err(e);
         }
     };
@@ -525,16 +531,20 @@ pub async fn api_openai_responses(
         return st.err_response(&headers, e);
     }
     let Some(raw_key) = AppState::extract_bearer(&headers) else {
-        st.risk.record_auth_failure(&ip);
         return st.err_response(&headers, RelayError::Unauthorized("missing bearer api key".into()));
     };
     let Some(model) = st.router.find_model(model_id) else {
         return st.err_response(&headers, RelayError::ModelNotFound(format!("unknown model {model_id}")));
     };
     let verified = match st.ledger.verify_api_key(&raw_key, &model.id).await {
-        Ok(k) => k,
+        Ok(k) => {
+            st.risk.record_auth_success(&ip);
+            k
+        }
         Err(e) => {
-            st.risk.record_auth_failure(&ip);
+            if matches!(e, RelayError::Unauthorized(_)) {
+                st.risk.record_auth_failure(&ip);
+            }
             return st.err_response(&headers, e);
         }
     };

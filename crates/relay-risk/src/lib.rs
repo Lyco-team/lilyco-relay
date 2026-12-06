@@ -147,6 +147,13 @@ impl RiskEngine {
         false
     }
 
+    /// Clear accumulated auth failure history for an IP after a verified authenticated request.
+    pub fn record_auth_success(&self, ip: &ClientIp) {
+        if let Ok(mut guard) = self.ip_tables.lock() {
+            guard.auth_fails.remove(ip.as_str());
+        }
+    }
+
     /// Rapid token-drain circuit breaker per API key.
     pub fn check_key_spend(&self, key_id: &str, est_credits: u64) -> Result<(), RelayError> {
         if est_credits > self.policy.max_credits_per_req {
