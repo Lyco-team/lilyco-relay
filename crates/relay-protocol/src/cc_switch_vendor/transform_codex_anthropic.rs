@@ -263,11 +263,10 @@ pub fn responses_request_to_anthropic(
     // Anthropic messages only accept user/assistant roles; degrading these items to
     // user silently changes instruction precedence.
     let mut system_parts = Vec::new();
-    if let Some(instructions) = body.get("instructions").and_then(|v| v.as_str()) {
-        if is_meaningful_text(instructions) {
+    if let Some(instructions) = body.get("instructions").and_then(|v| v.as_str())
+        && is_meaningful_text(instructions) {
             system_parts.push(instructions.trim().to_string());
         }
-    }
     if let Some(items) = body.get("input").and_then(Value::as_array) {
         for item in items {
             if matches!(
@@ -478,11 +477,10 @@ fn chat_tool_to_anthropic_tool(chat_tool: &Value) -> Option<Value> {
         .cloned()
         .filter(|value| value.as_object().is_some_and(|object| !object.is_empty()))
         .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-    if let Some(schema) = input_schema.as_object_mut() {
-        if schema.get("type").and_then(Value::as_str) != Some("object") {
+    if let Some(schema) = input_schema.as_object_mut()
+        && schema.get("type").and_then(Value::as_str) != Some("object") {
             schema.insert("type".to_string(), json!("object"));
         }
-    }
     let mut tool = json!({ "name": name, "input_schema": input_schema });
     if let Some(description) = function.get("description").and_then(|value| value.as_str()) {
         tool["description"] = json!(description);
@@ -1172,14 +1170,12 @@ fn drop_empty_messages(messages: &mut Vec<Value>) {
 
 /// Appends a content block to messages: merge if the last message has the same role, otherwise create a new message.
 fn push_block(messages: &mut Vec<Value>, role: &str, block: Value) {
-    if let Some(last) = messages.last_mut() {
-        if last.get("role").and_then(|r| r.as_str()) == Some(role) {
-            if let Some(arr) = last.get_mut("content").and_then(|c| c.as_array_mut()) {
+    if let Some(last) = messages.last_mut()
+        && last.get("role").and_then(|r| r.as_str()) == Some(role)
+            && let Some(arr) = last.get_mut("content").and_then(|c| c.as_array_mut()) {
                 arr.push(block);
                 return;
             }
-        }
-    }
     messages.push(json!({
         "role": role,
         "content": [block]
@@ -1189,9 +1185,9 @@ fn push_block(messages: &mut Vec<Value>, role: &str, block: Value) {
 /// Appends a tool result to a user turn while preserving Anthropic's required
 /// ordering: every tool_result block must precede any text or image blocks.
 fn push_tool_result_block(messages: &mut Vec<Value>, block: Value) {
-    if let Some(last) = messages.last_mut() {
-        if last.get("role").and_then(Value::as_str) == Some("user") {
-            if let Some(content) = last.get_mut("content").and_then(Value::as_array_mut) {
+    if let Some(last) = messages.last_mut()
+        && last.get("role").and_then(Value::as_str) == Some("user")
+            && let Some(content) = last.get_mut("content").and_then(Value::as_array_mut) {
                 let insert_at = content
                     .iter()
                     .position(|item| {
@@ -1201,8 +1197,6 @@ fn push_tool_result_block(messages: &mut Vec<Value>, block: Value) {
                 content.insert(insert_at, block);
                 return;
             }
-        }
-    }
     messages.push(json!({
         "role": "user",
         "content": [block]
@@ -1210,9 +1204,9 @@ fn push_tool_result_block(messages: &mut Vec<Value>, block: Value) {
 }
 
 fn push_assistant_thinking_block(messages: &mut Vec<Value>, block: Value) {
-    if let Some(last) = messages.last_mut() {
-        if last.get("role").and_then(Value::as_str) == Some("assistant") {
-            if let Some(content) = last.get_mut("content").and_then(Value::as_array_mut) {
+    if let Some(last) = messages.last_mut()
+        && last.get("role").and_then(Value::as_str) == Some("assistant")
+            && let Some(content) = last.get_mut("content").and_then(Value::as_array_mut) {
                 let index = content
                     .iter()
                     .take_while(|item| {
@@ -1225,8 +1219,6 @@ fn push_assistant_thinking_block(messages: &mut Vec<Value>, block: Value) {
                 content.insert(index, block);
                 return;
             }
-        }
-    }
     push_block(messages, "assistant", block);
 }
 
@@ -1542,17 +1534,15 @@ pub fn anthropic_sse_to_message_value(body: &str) -> Result<Value, ProxyError> {
                 }
             }
             "content_block_stop" => {
-                if let Some(index) = value.get("index").and_then(|v| v.as_u64()) {
-                    if let Some(accum) = json_accum.get(&index) {
-                        if !accum.trim().is_empty() {
+                if let Some(index) = value.get("index").and_then(|v| v.as_u64())
+                    && let Some(accum) = json_accum.get(&index)
+                        && !accum.trim().is_empty() {
                             let parsed: Value =
                                 serde_json::from_str(accum).unwrap_or_else(|_| json!({}));
                             if let Some(block) = blocks.get_mut(&index) {
                                 block["input"] = parsed;
                             }
                         }
-                    }
-                }
             }
             "message_delta" => {
                 if let Some(reason) = value.pointer("/delta/stop_reason").and_then(|v| v.as_str()) {

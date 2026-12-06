@@ -2,7 +2,7 @@ name: CI & Cross-Platform Build (lyco_dev)
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
   workflow_dispatch:
 
@@ -19,15 +19,23 @@ jobs:
           path: ysm-web
       - name: Install mold linker
         run: sudo apt-get update && sudo apt-get install -y mold clang
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Set up pinned YSM worker virtualenv
+        run: |
+          python -m venv ysm-web/engine/.venv
+          ysm-web/engine/.venv/bin/python -m pip install --upgrade pip
+          ysm-web/engine/.venv/bin/python -m pip install -r ysm-web/engine/requirements.txt
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-      - name: Check formatting & clippy
+      - name: Check clippy
         working-directory: lilyco-safe
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run full workspace unit & E2E tests
         working-directory: lilyco-safe
-        run: cargo test --workspace
+        run: bash scripts/test-workspace.sh
 
   cross-platform-zigbuild:
     needs: test-and-lint
@@ -56,7 +64,7 @@ jobs:
       - run: cargo binstall -y cargo-zigbuild
       - name: Build ${{ matrix.target }}
         working-directory: lilyco-safe
-        run: cargo zigbuild --release --target ${{ matrix.target }} -p relay-server
+        run: cargo zigbuild --release --locked --target ${{ matrix.target }} -p relay-server
 
   wasm-core-check:
     needs: test-and-lint
@@ -76,4 +84,4 @@ jobs:
           targets: wasm32-unknown-unknown
       - name: Verify relay-core compiles to WASM
         working-directory: lilyco-safe
-        run: cargo check -p relay-core --target wasm32-unknown-unknown
+        run: cargo check -p relay-core --locked --target wasm32-unknown-unknown

@@ -47,10 +47,9 @@ pub fn extract_multipart_model(body: &[u8]) -> Option<String> {
     let rest = &text[pos + marker.len()..];
     let sep = if let Some(i) = rest.find("\r\n\r\n") {
         &rest[i + 4..]
-    } else if let Some(i) = rest.find("\n\n") {
-        &rest[i + 2..]
     } else {
-        return None;
+        let i = rest.find("\n\n")?;
+        &rest[i + 2..]
     };
     let val = sep
         .split(['\r', '\n'])

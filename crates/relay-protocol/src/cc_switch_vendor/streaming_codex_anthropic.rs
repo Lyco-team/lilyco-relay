@@ -156,11 +156,10 @@ impl AnthropicToResponsesState {
                     format!("resp_{id}")
                 };
             }
-            if let Some(model) = message.get("model").and_then(|v| v.as_str()) {
-                if !model.is_empty() {
+            if let Some(model) = message.get("model").and_then(|v| v.as_str())
+                && !model.is_empty() {
                     self.model = model.to_string();
                 }
-            }
             if let Some(usage) = message.get("usage") {
                 self.merge_usage(usage);
             }
@@ -782,9 +781,9 @@ pub(crate) fn create_responses_sse_stream_from_anthropic_with_context<
         // line. This is common with buffering reverse proxies and must not discard
         // the last delta or terminal message_stop.
         if !stream_failed && !sse.pending().trim().is_empty() {
-            if !state.response_started {
-                if let Some(candidate) = json_document_candidate(sse.pending()) {
-                    if let Ok(body) = serde_json::from_str::<Value>(candidate) {
+            if !state.response_started
+                && let Some(candidate) = json_document_candidate(sse.pending())
+                    && let Ok(body) = serde_json::from_str::<Value>(candidate) {
                         for event in responses_sse_events_from_anthropic_message(
                             &body,
                             state.tool_context.clone(),
@@ -793,8 +792,6 @@ pub(crate) fn create_responses_sse_stream_from_anthropic_with_context<
                         }
                         state.completed = true;
                     }
-                }
-            }
             if !state.completed {
                 let (events, failed) = process_anthropic_sse_block(&mut state, sse.pending());
                 for event in events {

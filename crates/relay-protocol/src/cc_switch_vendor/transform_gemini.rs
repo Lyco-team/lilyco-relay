@@ -1356,12 +1356,11 @@ pub fn rectify_tool_call_args(
     }
     let mut changed = false;
 
-    if hint.expected_keys.iter().any(|key| key == "skill") && !args_object.contains_key("skill") {
-        if let Some(value) = args_object.remove("name") {
+    if hint.expected_keys.iter().any(|key| key == "skill") && !args_object.contains_key("skill")
+        && let Some(value) = args_object.remove("name") {
             args_object.insert("skill".to_string(), value);
             changed = true;
         }
-    }
 
     let expects_parameters_key = hint.expected_keys.iter().any(|key| key == "parameters");
     if !expects_parameters_key {
@@ -1484,11 +1483,10 @@ fn merge_thought_signatures_from_shadow(
     thought_signature_by_id: &mut HashMap<String, String>,
 ) {
     for tool_call in &turn.tool_calls {
-        if let (Some(id), Some(sig)) = (&tool_call.id, &tool_call.thought_signature) {
-            if !id.is_empty() && !sig.is_empty() {
+        if let (Some(id), Some(sig)) = (&tool_call.id, &tool_call.thought_signature)
+            && !id.is_empty() && !sig.is_empty() {
                 thought_signature_by_id.insert(id.clone(), sig.clone());
             }
-        }
     }
 }
 

@@ -673,7 +673,7 @@ impl UpstreamRouter {
                     DEFAULT_RATE_LIMIT_COOLDOWN_SECS,
                 ));
             }
-            if matches!(status.as_u16(), 401 | 402 | 403) || status.is_server_error() {
+            if matches!(status.as_u16(), 401..=403) || status.is_server_error() {
                 self.trip_cooldown(&ch.id, 30);
             }
             return Err(RelayError::UpstreamFailed(format!("upstream {} stream HTTP {}", ch.id, status.as_u16())));
@@ -757,7 +757,7 @@ impl UpstreamRouter {
                 DEFAULT_RATE_LIMIT_COOLDOWN_SECS,
             ));
         }
-        if matches!(status.as_u16(), 401 | 402 | 403) || status.is_server_error() {
+        if matches!(status.as_u16(), 401..=403) || status.is_server_error() {
             self.trip_cooldown(&ch.id, 60);
             return Err(RelayError::UpstreamFailed(format!(
                 "upstream {} returned HTTP {}",

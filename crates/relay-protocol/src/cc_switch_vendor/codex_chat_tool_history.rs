@@ -59,8 +59,8 @@ pub(super) fn preserve_invalid_tool_calls_as_text(messages: &mut Vec<Value>) -> 
                     append_context(&mut message, note);
                 }
             }
-        } else if message.get("role").and_then(Value::as_str) == Some("tool") {
-            if let Some((id, owner)) = message
+        } else if message.get("role").and_then(Value::as_str) == Some("tool")
+            && let Some((id, owner)) = message
                 .get("tool_call_id")
                 .and_then(Value::as_str)
                 .and_then(|id| invalid_owners.get(id).map(|owner| (id, *owner)))
@@ -74,7 +74,6 @@ pub(super) fn preserve_invalid_tool_calls_as_text(messages: &mut Vec<Value>) -> 
                 );
                 continue;
             }
-        }
         output.push(message);
     }
     *messages = output;
