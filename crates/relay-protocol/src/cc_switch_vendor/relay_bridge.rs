@@ -147,12 +147,12 @@ fn validate_client_hints(body: &Value) -> Result<(), RelayError> {
     // the default `["reasoning.encrypted_content"]` selector together with a
     // non-empty `reasoning` object; accepting it is safe because the stateless
     // upstream cannot return encrypted content and Codex degrades gracefully.
-    if let Some(include) = body.get("include") {
-        if !include.as_array().is_some_and(|a| {
+    if let Some(include) = body.get("include")
+        && !include.as_array().is_some_and(|a| {
             a.is_empty() || (a.len() == 1 && a[0] == "reasoning.encrypted_content")
-        }) {
-            return Err(invalid());
-        }
+        })
+    {
+        return Err(invalid());
     }
     Ok(())
 }
