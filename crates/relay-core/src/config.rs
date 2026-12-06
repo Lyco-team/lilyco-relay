@@ -243,5 +243,13 @@ mod tests {
         assert_eq!(free_decision.channel_id, "gemini-aistudio-free");
         assert_eq!(free_decision.upstream_model, "gemini-decision-1");
         assert_eq!((free_decision.input_per_m, free_decision.output_per_m, free_decision.allow_free), (0, 0, true));
+        let lchatgpt = catalog
+            .find_model("img:lchatgpt")
+            .expect("img:lchatgpt exists");
+        assert_eq!(lchatgpt.channel_id, "lchatgpt-img");
+        assert_eq!(lchatgpt.upstream_model, "img:lchatgpt");
+        assert_eq!(lchatgpt.billing_mode, BillingMode::PerCall);
+        assert_eq!(lchatgpt.compute_fixed_cost(1), 10);
+        assert!(!lchatgpt.allow_free);
     }
 }

@@ -533,3 +533,15 @@ upstream_model = "animagine-xl-4.0"
 input_per_m = 0
 output_per_m = 0
 allow_free = true
+
+# === lchatgpt 生图后端（ChatGPT 网页 chat 额度，经 127.0.0.1:8790） ===
+
+[[models]]
+id = "img:lchatgpt"
+channel_id = "lchatgpt-img"
+upstream_model = "img:lchatgpt"
+input_per_m = 0
+output_per_m = 0
+allow_free = false
+billing_mode = "per_call"
+unit_credits = 10
