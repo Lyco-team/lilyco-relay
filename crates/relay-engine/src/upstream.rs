@@ -111,9 +111,16 @@ fn apply_channel_mapping(lc: &LiveChannel, model: &ModelConfig) -> ModelConfig {
 
 impl UpstreamRouter {
     pub fn new(catalog: ModelsCatalog) -> Result<Self, RelayError> {
+        // Long-running streaming & high-throughput client:
+        // - read_timeout bounds idle stalls without killing active multi-minute reasoning/agent streams
+        // - warm connection pool + TCP keepalive + nodelay maximize concurrent SSE throughput
         let mut builder = Client::builder()
-            .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(90));
+            .connect_timeout(Duration::from_secs(12))
+            .read_timeout(Duration::from_secs(120))
+            .pool_max_idle_per_host(64)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30))
+            .tcp_nodelay(true);
         if let Ok(proxy_url) = std::env::var("UPSTREAM_PROXY")
             && !proxy_url.trim().is_empty()
             && let Ok(proxy) = reqwest::Proxy::all(proxy_url.trim())
@@ -1097,10 +1104,10 @@ impl UpstreamRouter {
             return Ok(response);
         }
         let (path,body)=match provider {
-            "openai_chat" | "gemini_openai" | "openai_compat" | "openrouter" => {
-                // openai_compat and openrouter upstreams expose /chat/completions only.
-                // Bridge /responses -> /chat/completions and attach CodexChatBridge so
-                // responses_json/responses_stream convert the reply back to Responses shape.
+            "openai_chat" | "gemini_openai" | "openrouter" => {
+                // These upstreams expose /chat/completions only; bridge /responses -> /chat/completions
+                // and attach CodexChatBridge so responses_json/responses_stream convert back to Responses shape.
+                // Generic "openai_compat" tries native /responses first and auto-falls back on 404/405 below.
                 let (body,bridge)=relay_protocol::CodexChatBridge::prepare(payload,model)?;
                 chat_bridge=Some(bridge);
                 ("chat/completions",body)
