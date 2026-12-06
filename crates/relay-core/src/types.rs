@@ -339,7 +339,7 @@ impl ChatReq {
                 call.validate()?;
             }
         }
-        if self.tools.len() > 128 {
+        if self.tools.len() > 512 {
             return Err(RelayError::InvalidInput("tools must contain at most 128 items".into()));
         }
         let mut description_bytes = 0usize;

@@ -13,18 +13,24 @@ use serde_json::Value;
 fn invalid() -> RelayError {
     RelayError::InvalidInput("unsupported or invalid Responses-to-Chat request field".into())
 }
+fn invalid_at(reason: &str) -> RelayError {
+    RelayError::InvalidInput(format!(
+        "unsupported or invalid Responses-to-Chat request field ({reason})"
+    ))
+}
 fn upstream() -> RelayError {
     RelayError::UpstreamFailed("invalid Chat-to-Responses upstream event".into())
 }
 fn keys(value: &Value, allowed: &[&str]) -> Result<(), RelayError> {
-    if value
-        .as_object()
-        .is_some_and(|m| m.keys().all(|k| allowed.contains(&k.as_str())))
-    {
-        Ok(())
-    } else {
-        Err(invalid())
+    let Some(map) = value.as_object() else {
+        return Err(invalid());
+    };
+    if let Some(bad) = map.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(RelayError::InvalidInput(format!(
+            "unsupported or invalid Responses-to-Chat request field: {bad}"
+        )));
     }
+    Ok(())
 }
 fn validate_input(input: &Value) -> Result<(), RelayError> {
     if input.is_string() {
@@ -121,25 +127,14 @@ fn validate_client_hints(body: &Value) -> Result<(), RelayError> {
         {
             return Err(invalid());
         }
-    if let Some(metadata) = body.get("client_metadata") {
-        keys(
-            metadata,
-            &[
-                "root_turn_id",
-                "session_id",
-                "thread_id",
-                "turn_id",
-                "x-codex-installation-id",
-                "x-codex-turn-metadata",
-                "x-codex-window-id",
-            ],
-        )?;
-        if !metadata.as_object().is_some_and(|m| {
-            m.values()
-                .all(|v| v.as_str().is_some_and(|s| s.len() <= 8192))
-        }) {
-            return Err(invalid());
-        }
+    if let Some(metadata) = body.get("client_metadata")
+        && !metadata.as_object().is_some_and(|m| {
+            m.len() <= 32
+                && m.values()
+                    .all(|v| v.as_str().is_some_and(|s| s.len() <= 8192))
+        })
+    {
+        return Err(invalid());
     }
     // Optional response expansion, not permission to fabricate encrypted state.
     // `include` is stripped before the request reaches the upstream chat API,
@@ -160,12 +155,20 @@ fn validate_client_hints(body: &Value) -> Result<(), RelayError> {
 fn validate_function(tool: &Value) -> Result<(), RelayError> {
     keys(
         tool,
-        &["type", "name", "description", "parameters", "strict"],
+        &[
+            "type",
+            "name",
+            "description",
+            "parameters",
+            "strict",
+            "defer_loading",
+        ],
     )?;
     if tool["type"] != "function"
         || !tool["name"].as_str().is_some_and(|s| !s.trim().is_empty())
         || !tool["parameters"].is_object()
-        || tool.get("strict").is_some_and(|v| v != &Value::Bool(false))
+        || tool.get("strict").is_some_and(|v| !v.is_boolean())
+        || tool.get("defer_loading").is_some_and(|v| !v.is_boolean())
     {
         return Err(invalid());
     }
@@ -176,16 +179,17 @@ fn validate_tools(tools: &Value) -> Result<usize, RelayError> {
     let mut identities = std::collections::HashSet::new();
     let tools = tools.as_array().ok_or_else(invalid)?;
     for tool in tools {
-        // Codex CLI declares built-in tools (e.g. web_search) on the wire. They
-        // are client-side capabilities: the conversion layer already skips them
-        // so they never reach the stateless upstream. Validate their minimal
-        // shape here and exclude them from the function-identity registry.
+        // Codex CLI declares built-in tools (e.g. web_search, custom/freeform, tool_search) on the wire.
+        // The conversion layer skips non-function hosted tools so they never reach stateless upstreams.
         match tool.get("type").and_then(Value::as_str) {
             Some("web_search") => {
-                keys(tool, &["type", "external_web_access"])?;
+                keys(tool, &["type", "external_web_access", "search_context_size"])?;
                 if tool.get("external_web_access").is_some_and(|v| !v.is_boolean()) {
                     return Err(invalid());
                 }
+                continue;
+            }
+            Some("custom" | "tool_search" | "local_shell") => {
                 continue;
             }
             Some("namespace") => {
@@ -215,8 +219,8 @@ fn validate_tools(tools: &Value) -> Result<usize, RelayError> {
             }
         }
     }
-    if identities.len() > 128 {
-        return Err(invalid());
+    if identities.len() > 512 {
+        return Err(invalid_at("too_many_tools"));
     }
     Ok(identities.len())
 }
@@ -234,6 +238,8 @@ pub(super) fn validate_stateless_request(
             "tools",
             "tool_choice",
             "stream",
+            "stream_options",
+            "service_tier",
             "max_output_tokens",
             "parallel_tool_calls",
             "temperature",
@@ -242,7 +248,11 @@ pub(super) fn validate_stateless_request(
             "store",
             "client_metadata",
             "prompt_cache_key",
+            "prompt_cache_options",
             "include",
+            "text",
+            "access_programs",
+            "request_country",
         ],
     )?;
     if body.get("store").is_some_and(|v| v != &Value::Bool(false))
@@ -268,7 +278,17 @@ pub(super) fn validate_stateless_request(
     let mut request = body.clone();
     request["model"] = upstream_model.into();
     if let Some(obj) = request.as_object_mut() {
-        for hint in ["client_metadata", "prompt_cache_key", "include"] {
+        for hint in [
+            "client_metadata",
+            "prompt_cache_key",
+            "prompt_cache_options",
+            "include",
+            "service_tier",
+            "stream_options",
+            "text",
+            "access_programs",
+            "request_country",
+        ] {
             obj.remove(hint);
         }
     }
@@ -290,30 +310,38 @@ impl CodexChatBridge {
         // field. For others (e.g. Qwen) the conversion layer intentionally drops
         // the client's generic reasoning hint, which is valid.
         if super::transform::supports_reasoning_effort(upstream_model)
-            && body.pointer("/reasoning/effort").is_some()
+            && body
+                .pointer("/reasoning/effort")
+                .and_then(Value::as_str)
+                .is_some_and(|e| !e.eq_ignore_ascii_case("none"))
             && converted.get("reasoning_effort").is_none()
         {
-            return Err(invalid());
+            return Err(invalid_at("missing_reasoning_effort"));
         }
-        // A false strict flag is already enforced by allowing only strict=false above.
+        // Strip Codex-only function flags (`strict`, `defer_loading`) before ChatReq / upstream forwarding.
         if let Some(tools) = converted.get_mut("tools").and_then(Value::as_array_mut) {
             for tool in tools {
-                if tool["function"]["strict"] == false
-                    && let Some(f) = tool["function"].as_object_mut() {
-                        f.remove("strict");
-                    }
+                if let Some(f) = tool.get_mut("function").and_then(Value::as_object_mut) {
+                    f.remove("strict");
+                    f.remove("defer_loading");
+                }
             }
         }
         let mut checked = converted.clone();
         if let Some(obj) = checked.as_object_mut()
             && let Some(max) = obj.remove("max_completion_tokens")
-                && obj.insert("max_tokens".into(), max).is_some() {
-                    return Err(invalid());
-                }
-        let req: ChatReq = serde_json::from_value(checked).map_err(|_| invalid())?;
+            && obj.insert("max_tokens".into(), max).is_some()
+        {
+            return Err(invalid_at("duplicate_max_tokens"));
+        }
+        let req: ChatReq = serde_json::from_value(checked)
+            .map_err(|e| invalid_at(&format!("chat_req_decode: {e}")))?;
         req.validate()?;
         if req.tools.len() != tool_count {
-            return Err(invalid());
+            return Err(invalid_at(&format!(
+                "tool_count_mismatch: req={} expected={tool_count}",
+                req.tools.len()
+            )));
         }
         // Do not allow desktop history repair to silently replace malformed tool calls.
         let history = body["input"].as_array();
