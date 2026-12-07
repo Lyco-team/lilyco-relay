@@ -448,7 +448,12 @@ impl CodexChatBridge {
         let outputs = history.map_or(0, |items| {
             items
                 .iter()
-                .filter(|i| i["type"] == "function_call_output")
+                .filter(|i| {
+                    i["type"] == "function_call_output"
+                        && i.get("call_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty())
+                })
                 .count()
         });
         if req
@@ -459,7 +464,7 @@ impl CodexChatBridge {
             != calls
             || req.messages.iter().filter(|m| m.role == "tool").count() != outputs
         {
-            return Err(invalid());
+            return Err(invalid_at("tool_history_count_mismatch"));
         }
         Ok((converted, Self { context }))
     }
@@ -632,6 +637,39 @@ mod tests {
         bad["store"] = true.into();
         assert!(CodexChatBridge::prepare(&bad, "provider-model").is_err());
     }
+    #[test]
+    fn relay_boundary_accepts_unpaired_named_goal_function_call_output() {
+        let body = json!({
+            "model": "free:sf-qwen2.5-7b",
+            "stream": true,
+            "store": false,
+            "input": [
+                {
+                    "type": "function_call_output",
+                    "name": "create_goal",
+                    "namespace": "goals",
+                    "output": "{\"status\":\"active\",\"objective\":\"写一个贪吃蛇\"}"
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Reply with GOAL_OK"}]
+                }
+            ]
+        });
+        let (chat, _) = CodexChatBridge::prepare(&body, "Qwen/Qwen2.5-7B-Instruct").unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["role"], "user");
+        assert!(
+            msgs[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("[goals.create_goal]:")
+        );
+        assert_eq!(msgs[1]["role"], "user");
+    }
+
     #[test]
     fn relay_boundary_rejects_truncated_stream_completion() {
         let (_, bridge) =
