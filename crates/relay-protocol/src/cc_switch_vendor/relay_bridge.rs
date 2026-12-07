@@ -45,7 +45,16 @@ fn validate_input(input: &Value) -> Result<(), RelayError> {
             "message" => {
                 keys(
                     item,
-                    &["type", "role", "content", "id", "status", "phase", "end_turn"],
+                    &[
+                        "type",
+                        "role",
+                        "name",
+                        "content",
+                        "id",
+                        "status",
+                        "phase",
+                        "end_turn",
+                    ],
                 )?;
                 if !matches!(
                     item["role"].as_str(),
