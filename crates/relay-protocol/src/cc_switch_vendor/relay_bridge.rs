@@ -115,11 +115,24 @@ fn validate_input(input: &Value) -> Result<(), RelayError> {
                 }
             }
             "function_call_output" => {
-                keys(item, &["type", "id", "call_id", "name", "output", "status"])?;
-                if !item["call_id"].as_str().is_some_and(|s| !s.is_empty())
+                keys(
+                    item,
+                    &[
+                        "type",
+                        "id",
+                        "call_id",
+                        "name",
+                        "namespace",
+                        "output",
+                        "status",
+                    ],
+                )?;
+                let has_call_id = item["call_id"].as_str().is_some_and(|s| !s.is_empty());
+                let has_name = item["name"].as_str().is_some_and(|s| !s.is_empty());
+                if (!has_call_id && !has_name)
                     || !(item["output"].is_string() || item["output"].is_array())
                 {
-                    return Err(invalid());
+                    return Err(invalid_at("function_call_output_shape"));
                 }
             }
             "reasoning" => {
@@ -321,23 +334,54 @@ pub(super) fn validate_stateless_request(
             if let Some(obj) = item.as_object_mut() {
                 obj.remove("phase");
                 obj.remove("end_turn");
-                let item_type = obj.get("type").and_then(Value::as_str).unwrap_or("message");
-                if item_type == "message" || item_type == "function_call_output" {
+                let item_type = obj
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("message")
+                    .to_string();
+                if item_type == "function_call_output" {
+                    let output_text = if let Some(parts) = obj.get("output").and_then(Value::as_array) {
+                        parts
+                            .iter()
+                            .filter_map(|p| {
+                                p.get("text")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| p.as_str())
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    } else {
+                        obj.get("output")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string()
+                    };
+                    let has_call_id = obj
+                        .get("call_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty());
+                    if !has_call_id {
+                        // Unpaired named function_call_output (e.g. /goal state injection):
+                        // represent as a user context message for /chat/completions.
+                        let ns = obj.get("namespace").and_then(Value::as_str).unwrap_or("");
+                        let name = obj.get("name").and_then(Value::as_str).unwrap_or("tool");
+                        let label = if ns.is_empty() {
+                            name.to_string()
+                        } else {
+                            format!("{ns}.{name}")
+                        };
+                        *item = serde_json::json!({
+                            "type": "message",
+                            "role": "user",
+                            "content": format!("[{label}]: {output_text}")
+                        });
+                    } else {
+                        obj.remove("name");
+                        obj.remove("namespace");
+                        obj.insert("output".into(), Value::String(output_text));
+                    }
+                } else if item_type == "message" {
                     obj.remove("name");
-                }
-                if obj.get("type").and_then(Value::as_str) == Some("function_call_output")
-                    && let Some(parts) = obj.get("output").and_then(Value::as_array)
-                {
-                    let joined: String = parts
-                        .iter()
-                        .filter_map(|p| {
-                            p.get("text")
-                                .and_then(Value::as_str)
-                                .or_else(|| p.as_str())
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    obj.insert("output".into(), Value::String(joined));
                 }
             }
         }
