@@ -26,8 +26,9 @@ fn keys(value: &Value, allowed: &[&str]) -> Result<(), RelayError> {
         return Err(invalid());
     };
     if let Some(bad) = map.keys().find(|k| !allowed.contains(&k.as_str())) {
+        let kind = map.get("type").and_then(Value::as_str).unwrap_or("root");
         return Err(RelayError::InvalidInput(format!(
-            "unsupported or invalid Responses-to-Chat request field: {bad}"
+            "unsupported or invalid Responses-to-Chat request field: {bad} (in {kind})"
         )));
     }
     Ok(())
@@ -37,13 +38,25 @@ fn validate_input(input: &Value) -> Result<(), RelayError> {
         return Ok(());
     }
     let items = input.as_array().ok_or_else(invalid)?;
-    if items.len() > 256 {
-        return Err(invalid());
+    if items.len() > 1024 {
+        return Err(invalid_at("too_many_input_items"));
     }
     for item in items {
         match item["type"].as_str().unwrap_or("message") {
             "message" => {
-                keys(item, &["type", "role", "content", "id", "status"])?;
+                keys(
+                    item,
+                    &[
+                        "type",
+                        "role",
+                        "name",
+                        "content",
+                        "id",
+                        "status",
+                        "phase",
+                        "end_turn",
+                    ],
+                )?;
                 if !matches!(
                     item["role"].as_str(),
                     Some("user" | "assistant" | "system" | "developer")
@@ -54,7 +67,7 @@ fn validate_input(input: &Value) -> Result<(), RelayError> {
                     for part in parts {
                         match part["type"].as_str() {
                             Some("input_text" | "output_text") => {
-                                keys(part, &["type", "text", "annotations"])?;
+                                keys(part, &["type", "text", "annotations", "logprobs", "name"])?;
                                 if !part["text"].is_string()
                                     || part
                                         .get("annotations")
@@ -102,12 +115,28 @@ fn validate_input(input: &Value) -> Result<(), RelayError> {
                 }
             }
             "function_call_output" => {
-                keys(item, &["type", "id", "call_id", "output", "status"])?;
-                if !item["call_id"].as_str().is_some_and(|s| !s.is_empty())
-                    || !item["output"].is_string()
+                keys(
+                    item,
+                    &[
+                        "type",
+                        "id",
+                        "call_id",
+                        "name",
+                        "namespace",
+                        "output",
+                        "status",
+                    ],
+                )?;
+                let has_call_id = item["call_id"].as_str().is_some_and(|s| !s.is_empty());
+                let has_name = item["name"].as_str().is_some_and(|s| !s.is_empty());
+                if (!has_call_id && !has_name)
+                    || !(item["output"].is_string() || item["output"].is_array())
                 {
-                    return Err(invalid());
+                    return Err(invalid_at("function_call_output_shape"));
                 }
+            }
+            "reasoning" => {
+                keys(item, &["type", "id", "summary", "content", "status"])?;
             }
             // Native opaque state, encrypted thinking, remote compaction and built-in tools
             // require separate tenant-scoped review before enabling.
@@ -183,7 +212,10 @@ fn validate_tools(tools: &Value) -> Result<usize, RelayError> {
         // The conversion layer skips non-function hosted tools so they never reach stateless upstreams.
         match tool.get("type").and_then(Value::as_str) {
             Some("web_search") => {
-                keys(tool, &["type", "external_web_access", "search_context_size"])?;
+                keys(
+                    tool,
+                    &["type", "name", "external_web_access", "search_context_size"],
+                )?;
                 if tool.get("external_web_access").is_some_and(|v| !v.is_boolean()) {
                     return Err(invalid());
                 }
@@ -292,6 +324,68 @@ pub(super) fn validate_stateless_request(
             obj.remove(hint);
         }
     }
+    // Normalize Codex v0.1.0 multi-turn history items for stateless /chat/completions conversion:
+    // - Strip message `phase`/`end_turn` metadata
+    // - Flatten array `function_call_output.output` parts to plain text
+    // - Drop stateless `reasoning` items that have no chat-completions equivalent
+    if let Some(items) = request.get_mut("input").and_then(Value::as_array_mut) {
+        items.retain(|item| item.get("type").and_then(Value::as_str) != Some("reasoning"));
+        for item in items.iter_mut() {
+            if let Some(obj) = item.as_object_mut() {
+                obj.remove("phase");
+                obj.remove("end_turn");
+                let item_type = obj
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("message")
+                    .to_string();
+                if item_type == "function_call_output" {
+                    let output_text = if let Some(parts) = obj.get("output").and_then(Value::as_array) {
+                        parts
+                            .iter()
+                            .filter_map(|p| {
+                                p.get("text")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| p.as_str())
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    } else {
+                        obj.get("output")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string()
+                    };
+                    let has_call_id = obj
+                        .get("call_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty());
+                    if !has_call_id {
+                        // Unpaired named function_call_output (e.g. /goal state injection):
+                        // represent as a user context message for /chat/completions.
+                        let ns = obj.get("namespace").and_then(Value::as_str).unwrap_or("");
+                        let name = obj.get("name").and_then(Value::as_str).unwrap_or("tool");
+                        let label = if ns.is_empty() {
+                            name.to_string()
+                        } else {
+                            format!("{ns}.{name}")
+                        };
+                        *item = serde_json::json!({
+                            "type": "message",
+                            "role": "user",
+                            "content": format!("[{label}]: {output_text}")
+                        });
+                    } else {
+                        obj.remove("name");
+                        obj.remove("namespace");
+                        obj.insert("output".into(), Value::String(output_text));
+                    }
+                } else if item_type == "message" {
+                    obj.remove("name");
+                }
+            }
+        }
+    }
     Ok((request, tool_count))
 }
 
@@ -354,7 +448,12 @@ impl CodexChatBridge {
         let outputs = history.map_or(0, |items| {
             items
                 .iter()
-                .filter(|i| i["type"] == "function_call_output")
+                .filter(|i| {
+                    i["type"] == "function_call_output"
+                        && i.get("call_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty())
+                })
                 .count()
         });
         if req
@@ -365,7 +464,7 @@ impl CodexChatBridge {
             != calls
             || req.messages.iter().filter(|m| m.role == "tool").count() != outputs
         {
-            return Err(invalid());
+            return Err(invalid_at("tool_history_count_mismatch"));
         }
         Ok((converted, Self { context }))
     }
@@ -538,6 +637,39 @@ mod tests {
         bad["store"] = true.into();
         assert!(CodexChatBridge::prepare(&bad, "provider-model").is_err());
     }
+    #[test]
+    fn relay_boundary_accepts_unpaired_named_goal_function_call_output() {
+        let body = json!({
+            "model": "free:sf-qwen2.5-7b",
+            "stream": true,
+            "store": false,
+            "input": [
+                {
+                    "type": "function_call_output",
+                    "name": "create_goal",
+                    "namespace": "goals",
+                    "output": "{\"status\":\"active\",\"objective\":\"写一个贪吃蛇\"}"
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Reply with GOAL_OK"}]
+                }
+            ]
+        });
+        let (chat, _) = CodexChatBridge::prepare(&body, "Qwen/Qwen2.5-7B-Instruct").unwrap();
+        let msgs = chat["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["role"], "user");
+        assert!(
+            msgs[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("[goals.create_goal]:")
+        );
+        assert_eq!(msgs[1]["role"], "user");
+    }
+
     #[test]
     fn relay_boundary_rejects_truncated_stream_completion() {
         let (_, bridge) =

@@ -1071,7 +1071,12 @@ impl UpstreamRouter {
                     return Ok(response);
                 }
                 Err(e) => {
-                    if !self.is_model_cooled(&ch.id, &effective.upstream_model) {
+                    // Only trip failover cooldown when there are sibling channels in the pool
+                    // to route around, and never cool down a channel on client InvalidInput errors.
+                    if pool.len() > 1
+                        && matches!(e, RelayError::UpstreamFailed(_))
+                        && !self.is_model_cooled(&ch.id, &effective.upstream_model)
+                    {
                         let key = Self::model_cooldown_key(&ch.id, &effective.upstream_model);
                         self.trip_cooldown(&key, 30);
                     }
@@ -1127,18 +1132,21 @@ impl UpstreamRouter {
         let mut response=request.json(&body).send().await
             .map_err(|_| RelayError::UpstreamFailed("responses upstream connection failed".into()))?;
         // Auto-fallback: if a generic provider returned 404/405 on /responses, retry via CodexChatBridge -> /chat/completions.
-        if path == "responses"
-            && matches!(response.status().as_u16(), 404 | 405)
-            && let Ok((chat_body, bridge)) = relay_protocol::CodexChatBridge::prepare(payload, model)
-        {
+        if path == "responses" && matches!(response.status().as_u16(), 404 | 405) {
+            let (chat_body, bridge) = relay_protocol::CodexChatBridge::prepare(payload, model)?;
             let fallback_url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-            if let Ok(fallback_resp) = self.client.post(fallback_url).bearer_auth(key).json(&chat_body).send().await {
-                response = fallback_resp;
-                chat_bridge = Some(bridge);
-            }
+            response = self
+                .client
+                .post(fallback_url)
+                .bearer_auth(key)
+                .json(&chat_body)
+                .send()
+                .await
+                .map_err(|_| RelayError::UpstreamFailed("responses chat-bridge fallback failed".into()))?;
+            chat_bridge = Some(bridge);
         }
         if response.status().as_u16() == 429 {
-            return Err(self.rate_limit_error((channel_id, model), response.headers(), DEFAULT_RATE_LIMIT_COOLDOWN_SECS));
+            return Err(self.rate_limit_error((channel_id, model), response.headers(), 5));
         }
         if !response.status().is_success() {
             return Err(RelayError::UpstreamFailed(format!("responses upstream HTTP {}",response.status().as_u16())));
