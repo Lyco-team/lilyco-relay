@@ -1071,7 +1071,12 @@ impl UpstreamRouter {
                     return Ok(response);
                 }
                 Err(e) => {
-                    if !self.is_model_cooled(&ch.id, &effective.upstream_model) {
+                    // Only trip failover cooldown when there are sibling channels in the pool
+                    // to route around, and never cool down a channel on client InvalidInput errors.
+                    if pool.len() > 1
+                        && matches!(e, RelayError::UpstreamFailed(_))
+                        && !self.is_model_cooled(&ch.id, &effective.upstream_model)
+                    {
                         let key = Self::model_cooldown_key(&ch.id, &effective.upstream_model);
                         self.trip_cooldown(&key, 30);
                     }
@@ -1138,7 +1143,7 @@ impl UpstreamRouter {
             }
         }
         if response.status().as_u16() == 429 {
-            return Err(self.rate_limit_error((channel_id, model), response.headers(), DEFAULT_RATE_LIMIT_COOLDOWN_SECS));
+            return Err(self.rate_limit_error((channel_id, model), response.headers(), 5));
         }
         if !response.status().is_success() {
             return Err(RelayError::UpstreamFailed(format!("responses upstream HTTP {}",response.status().as_u16())));
