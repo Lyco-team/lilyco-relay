@@ -26,8 +26,9 @@ fn keys(value: &Value, allowed: &[&str]) -> Result<(), RelayError> {
         return Err(invalid());
     };
     if let Some(bad) = map.keys().find(|k| !allowed.contains(&k.as_str())) {
+        let kind = map.get("type").and_then(Value::as_str).unwrap_or("root");
         return Err(RelayError::InvalidInput(format!(
-            "unsupported or invalid Responses-to-Chat request field: {bad}"
+            "unsupported or invalid Responses-to-Chat request field: {bad} (in {kind})"
         )));
     }
     Ok(())
@@ -66,7 +67,7 @@ fn validate_input(input: &Value) -> Result<(), RelayError> {
                     for part in parts {
                         match part["type"].as_str() {
                             Some("input_text" | "output_text") => {
-                                keys(part, &["type", "text", "annotations", "logprobs"])?;
+                                keys(part, &["type", "text", "annotations", "logprobs", "name"])?;
                                 if !part["text"].is_string()
                                     || part
                                         .get("annotations")
@@ -114,7 +115,7 @@ fn validate_input(input: &Value) -> Result<(), RelayError> {
                 }
             }
             "function_call_output" => {
-                keys(item, &["type", "id", "call_id", "output", "status"])?;
+                keys(item, &["type", "id", "call_id", "name", "output", "status"])?;
                 if !item["call_id"].as_str().is_some_and(|s| !s.is_empty())
                     || !(item["output"].is_string() || item["output"].is_array())
                 {
@@ -198,7 +199,10 @@ fn validate_tools(tools: &Value) -> Result<usize, RelayError> {
         // The conversion layer skips non-function hosted tools so they never reach stateless upstreams.
         match tool.get("type").and_then(Value::as_str) {
             Some("web_search") => {
-                keys(tool, &["type", "external_web_access", "search_context_size"])?;
+                keys(
+                    tool,
+                    &["type", "name", "external_web_access", "search_context_size"],
+                )?;
                 if tool.get("external_web_access").is_some_and(|v| !v.is_boolean()) {
                     return Err(invalid());
                 }
@@ -317,6 +321,10 @@ pub(super) fn validate_stateless_request(
             if let Some(obj) = item.as_object_mut() {
                 obj.remove("phase");
                 obj.remove("end_turn");
+                let item_type = obj.get("type").and_then(Value::as_str).unwrap_or("message");
+                if item_type == "message" || item_type == "function_call_output" {
+                    obj.remove("name");
+                }
                 if obj.get("type").and_then(Value::as_str) == Some("function_call_output")
                     && let Some(parts) = obj.get("output").and_then(Value::as_array)
                 {
