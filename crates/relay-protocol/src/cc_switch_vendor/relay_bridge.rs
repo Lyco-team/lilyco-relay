@@ -37,13 +37,16 @@ fn validate_input(input: &Value) -> Result<(), RelayError> {
         return Ok(());
     }
     let items = input.as_array().ok_or_else(invalid)?;
-    if items.len() > 256 {
-        return Err(invalid());
+    if items.len() > 1024 {
+        return Err(invalid_at("too_many_input_items"));
     }
     for item in items {
         match item["type"].as_str().unwrap_or("message") {
             "message" => {
-                keys(item, &["type", "role", "content", "id", "status"])?;
+                keys(
+                    item,
+                    &["type", "role", "content", "id", "status", "phase", "end_turn"],
+                )?;
                 if !matches!(
                     item["role"].as_str(),
                     Some("user" | "assistant" | "system" | "developer")
@@ -54,7 +57,7 @@ fn validate_input(input: &Value) -> Result<(), RelayError> {
                     for part in parts {
                         match part["type"].as_str() {
                             Some("input_text" | "output_text") => {
-                                keys(part, &["type", "text", "annotations"])?;
+                                keys(part, &["type", "text", "annotations", "logprobs"])?;
                                 if !part["text"].is_string()
                                     || part
                                         .get("annotations")
@@ -104,10 +107,13 @@ fn validate_input(input: &Value) -> Result<(), RelayError> {
             "function_call_output" => {
                 keys(item, &["type", "id", "call_id", "output", "status"])?;
                 if !item["call_id"].as_str().is_some_and(|s| !s.is_empty())
-                    || !item["output"].is_string()
+                    || !(item["output"].is_string() || item["output"].is_array())
                 {
                     return Err(invalid());
                 }
+            }
+            "reasoning" => {
+                keys(item, &["type", "id", "summary", "content", "status"])?;
             }
             // Native opaque state, encrypted thinking, remote compaction and built-in tools
             // require separate tenant-scoped review before enabling.
@@ -290,6 +296,33 @@ pub(super) fn validate_stateless_request(
             "request_country",
         ] {
             obj.remove(hint);
+        }
+    }
+    // Normalize Codex v0.1.0 multi-turn history items for stateless /chat/completions conversion:
+    // - Strip message `phase`/`end_turn` metadata
+    // - Flatten array `function_call_output.output` parts to plain text
+    // - Drop stateless `reasoning` items that have no chat-completions equivalent
+    if let Some(items) = request.get_mut("input").and_then(Value::as_array_mut) {
+        items.retain(|item| item.get("type").and_then(Value::as_str) != Some("reasoning"));
+        for item in items.iter_mut() {
+            if let Some(obj) = item.as_object_mut() {
+                obj.remove("phase");
+                obj.remove("end_turn");
+                if obj.get("type").and_then(Value::as_str) == Some("function_call_output")
+                    && let Some(parts) = obj.get("output").and_then(Value::as_array)
+                {
+                    let joined: String = parts
+                        .iter()
+                        .filter_map(|p| {
+                            p.get("text")
+                                .and_then(Value::as_str)
+                                .or_else(|| p.as_str())
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    obj.insert("output".into(), Value::String(joined));
+                }
+            }
         }
     }
     Ok((request, tool_count))
