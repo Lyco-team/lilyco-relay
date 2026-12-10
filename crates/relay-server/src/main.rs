@@ -188,6 +188,18 @@ mod tests {
         );
         let mock = mock.route("/responses", post(|axum::Json(request): axum::Json<serde_json::Value>| async move {
             assert_eq!(request["model"], "gemini-2.5-flash");
+            if request["input"] == "context-overflow-fixture" {
+                return (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::Json(serde_json::json!({
+                        "error": {
+                            "code": "context_length_exceeded",
+                            "message": "maximum context length exceeded: context-overflow-fixture"
+                        }
+                    })),
+                )
+                    .into_response();
+            }
             if request["input"].to_string().contains("native-schema-fixture") {
                 use serde_json::json;
                 assert_eq!(request["text"]["format"],json!({"type":"json_schema","name":"anthropic_output","strict":true,
@@ -1661,6 +1673,28 @@ stream_max_retries = 0
         assert!(text.contains("event: error"));
         assert!(!text.contains("event: response.completed"));
         assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,96);
+    }
+
+    #[tokio::test]
+    async fn responses_context_overflow_is_classified_and_refunded() {
+        let (addr, ledger, api_key) = spawn_test_relay().await;
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr}/v1/responses"))
+            .bearer_auth(api_key)
+            .json(&serde_json::json!({
+                "model": "gemini-2.5-flash",
+                "input": "context-overflow-fixture",
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["code"], "context_length_exceeded");
+        assert!(!body.to_string().contains("context-overflow-fixture"));
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits, 100);
     }
 
     #[tokio::test]
