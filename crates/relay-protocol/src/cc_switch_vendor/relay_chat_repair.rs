@@ -159,10 +159,8 @@ impl GeminiChatRepair {
                     .is_some_and(|n| !n.is_empty() && state.name == n);
                 state.record(call)?;
                 call["index"] = json!(index);
-                if repeated_name {
-                    if let Some(f) = call["function"].as_object_mut() {
-                        f.remove("name");
-                    }
+                if repeated_name && let Some(f) = call["function"].as_object_mut() {
+                    f.remove("name");
                 }
             }
         }

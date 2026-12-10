@@ -188,6 +188,18 @@ mod tests {
         );
         let mock = mock.route("/responses", post(|axum::Json(request): axum::Json<serde_json::Value>| async move {
             assert_eq!(request["model"], "gemini-2.5-flash");
+            if request["input"] == "context-overflow-fixture" {
+                return (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::Json(serde_json::json!({
+                        "error": {
+                            "code": "context_length_exceeded",
+                            "message": "maximum context length exceeded: context-overflow-fixture"
+                        }
+                    })),
+                )
+                    .into_response();
+            }
             if request["input"].to_string().contains("native-schema-fixture") {
                 use serde_json::json;
                 assert_eq!(request["text"]["format"],json!({"type":"json_schema","name":"anthropic_output","strict":true,
@@ -915,7 +927,7 @@ mod tests {
                     if !body["tools"].as_array().is_none_or(Vec::is_empty) {
                         if body["stream"] == true {
                             let frames = [
-                                json!({"id":"cap-1","model":"healthy-capable-upstream","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{"path":"src/main.rs"}"}}]},"finish_reason":"tool_calls"}]}),
+                                json!({"id":"cap-1","model":"healthy-capable-upstream","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":r#"{"path":"src/main.rs"}"#}}]},"finish_reason":"tool_calls"}]}),
                                 json!({"choices":[],"usage":{"prompt_tokens":18,"completion_tokens":9}}),
                             ];
                             let wire = frames.iter().map(|v| format!("data: {v}\n\n")).collect::<String>() + "data: [DONE]\n\n";
@@ -931,7 +943,7 @@ mod tests {
                                     "tool_calls": [{
                                         "id": "call_1",
                                         "type": "function",
-                                        "function": {"name": "read_file", "arguments": "{"path":"src/main.rs"}"}
+                                        "function": {"name": "read_file", "arguments": r#"{"path":"src/main.rs"}"#}
                                     }]
                                 },
                                 "finish_reason": "tool_calls"
@@ -944,7 +956,7 @@ mod tests {
                         "id": "cap-schema",
                         "model": "healthy-capable-upstream",
                         "choices": [{
-                            "message": {"role": "assistant", "content": "{"ok":true,"reason":"done"}"},
+                            "message": {"role": "assistant", "content": r#"{"ok":true,"reason":"done"}"#},
                             "finish_reason": "stop"
                         }],
                         "usage": {"prompt_tokens": 14, "completion_tokens": 7}
@@ -1661,6 +1673,28 @@ stream_max_retries = 0
         assert!(text.contains("event: error"));
         assert!(!text.contains("event: response.completed"));
         assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits,96);
+    }
+
+    #[tokio::test]
+    async fn responses_context_overflow_is_classified_and_refunded() {
+        let (addr, ledger, api_key) = spawn_test_relay().await;
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr}/v1/responses"))
+            .bearer_auth(api_key)
+            .json(&serde_json::json!({
+                "model": "gemini-2.5-flash",
+                "input": "context-overflow-fixture",
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["code"], "context_length_exceeded");
+        assert!(!body.to_string().contains("context-overflow-fixture"));
+        assert_eq!(ledger.get_wallet("alice").await.unwrap().paid_credits, 100);
     }
 
     #[tokio::test]

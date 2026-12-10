@@ -109,6 +109,40 @@ fn apply_channel_mapping(lc: &LiveChannel, model: &ModelConfig) -> ModelConfig {
     model.clone()
 }
 
+async fn is_responses_context_overflow(mut response: reqwest::Response) -> bool {
+    // The upstream may echo request content. Read a bounded error envelope and
+    // return the classification alone to the caller.
+    const MAX_ERROR_BYTES: usize = 8192;
+    let mut bytes = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        if chunk.len() > MAX_ERROR_BYTES - bytes.len() {
+            return false;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    responses_context_overflow_body(&bytes)
+}
+
+fn responses_context_overflow_body(bytes: &[u8]) -> bool {
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return false;
+    };
+    let error = body.get("error").unwrap_or(&body);
+    if error.get("code").and_then(serde_json::Value::as_str)
+        == Some("context_length_exceeded")
+    {
+        return true;
+    }
+    let message = error
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    message.contains("maximum context length")
+        || message.contains("exceeds the context window")
+        || message.contains("input is too long")
+}
+
 impl UpstreamRouter {
     pub fn new(catalog: ModelsCatalog) -> Result<Self, RelayError> {
         let mut builder = Client::builder()
@@ -684,7 +718,7 @@ impl UpstreamRouter {
                     DEFAULT_RATE_LIMIT_COOLDOWN_SECS,
                 ));
             }
-            if matches!(status.as_u16(), 401 | 402 | 403) || status.is_server_error() {
+            if matches!(status.as_u16(), 401..=403) || status.is_server_error() {
                 self.trip_cooldown(&ch.id, 30);
             }
             return Err(RelayError::UpstreamFailed(format!("upstream {} stream HTTP {}", ch.id, status.as_u16())));
@@ -768,7 +802,7 @@ impl UpstreamRouter {
                 DEFAULT_RATE_LIMIT_COOLDOWN_SECS,
             ));
         }
-        if matches!(status.as_u16(), 401 | 402 | 403) || status.is_server_error() {
+        if matches!(status.as_u16(), 401..=403) || status.is_server_error() {
             self.trip_cooldown(&ch.id, 60);
             return Err(RelayError::UpstreamFailed(format!(
                 "upstream {} returned HTTP {}",
@@ -1118,7 +1152,22 @@ impl UpstreamRouter {
             return Err(self.rate_limit_error((channel_id, model), response.headers(), DEFAULT_RATE_LIMIT_COOLDOWN_SECS));
         }
         if !response.status().is_success() {
-            return Err(RelayError::UpstreamFailed(format!("responses upstream HTTP {}",response.status().as_u16())));
+            let status = response.status().as_u16();
+            if status == 400 {
+                return Err(if is_responses_context_overflow(response).await {
+                    RelayError::ContextLengthExceeded
+                } else {
+                    RelayError::InvalidInput("upstream rejected the Responses request".into())
+                });
+            }
+            if matches!(status, 401 | 403) {
+                return Err(RelayError::Forbidden(format!(
+                    "responses upstream rejected access (HTTP {status})"
+                )));
+            }
+            return Err(RelayError::UpstreamFailed(format!(
+                "responses upstream HTTP {status}"
+            )));
         }
         if payload["stream"]==true && !response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("text/event-stream")) {
@@ -1411,5 +1460,24 @@ mod cooldown_tests {
             UpstreamRouter::parse_retry_after_secs(&invalid, DEFAULT_RATE_LIMIT_COOLDOWN_SECS),
             DEFAULT_RATE_LIMIT_COOLDOWN_SECS
         );
+    }
+}
+
+#[cfg(test)]
+mod responses_error_tests {
+    use super::responses_context_overflow_body;
+
+    #[test]
+    fn recognizes_upstream_context_overflow() {
+        assert!(responses_context_overflow_body(
+            br#"{"error":{"code":"context_length_exceeded"}}"#
+        ));
+        assert!(responses_context_overflow_body(
+            br#"{"error":{"message":"Your input exceeds the context window."}}"#
+        ));
+        assert!(!responses_context_overflow_body(
+            br#"{"error":{"code":"access_denied","message":"Request forbidden."}}"#
+        ));
+        assert!(!responses_context_overflow_body(b"upstream error"));
     }
 }

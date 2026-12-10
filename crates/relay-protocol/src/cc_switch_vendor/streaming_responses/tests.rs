@@ -2318,13 +2318,13 @@ async fn test_streaming_conversion_interleaved_tool_deltas_by_item_id() {
     for event in &events {
         if event.get("type").and_then(|v| v.as_str()) == Some("content_block_start") {
             let cb = event.get("content_block");
-            if cb.and_then(|v| v.get("type")).and_then(|v| v.as_str()) == Some("tool_use") {
-                if let (Some(call_id), Some(index)) = (
+            if cb.and_then(|v| v.get("type")).and_then(|v| v.as_str()) == Some("tool_use")
+                && let (Some(call_id), Some(index)) = (
                     cb.and_then(|v| v.get("id")).and_then(|v| v.as_str()),
                     event.get("index").and_then(|v| v.as_u64()),
-                ) {
-                    tool_index_by_call.insert(call_id.to_string(), index);
-                }
+                )
+            {
+                tool_index_by_call.insert(call_id.to_string(), index);
             }
         }
     }

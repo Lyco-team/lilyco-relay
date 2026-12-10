@@ -160,13 +160,13 @@ fn responses_json_to_anthropic_sse(
                         "content_block_start",
                         &json!({"type":"content_block_start","index":index,"content_block":{"type":"text","text":""}}),
                     ));
-                    if let Some(text) = block.get("text").and_then(Value::as_str) {
-                        if !text.is_empty() {
-                            events.push(anthropic_sse(
+                    if let Some(text) = block.get("text").and_then(Value::as_str)
+                        && !text.is_empty()
+                    {
+                        events.push(anthropic_sse(
                                 "content_block_delta",
                                 &json!({"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":text}}),
                             ));
-                        }
                     }
                     events.push(anthropic_sse(
                         "content_block_stop",
@@ -252,21 +252,21 @@ fn responses_json_to_anthropic_sse(
                         "content_block_start",
                         &json!({"type":"content_block_start","index":index,"content_block":{"type":"thinking","thinking":""}}),
                     ));
-                    if let Some(thinking) = block.get("thinking").and_then(Value::as_str) {
-                        if !thinking.is_empty() {
-                            events.push(anthropic_sse(
+                    if let Some(thinking) = block.get("thinking").and_then(Value::as_str)
+                        && !thinking.is_empty()
+                    {
+                        events.push(anthropic_sse(
                                 "content_block_delta",
                                 &json!({"type":"content_block_delta","index":index,"delta":{"type":"thinking_delta","thinking":thinking}}),
                             ));
-                        }
                     }
-                    if let Some(signature) = block.get("signature").and_then(Value::as_str) {
-                        if !signature.is_empty() {
-                            events.push(anthropic_sse(
+                    if let Some(signature) = block.get("signature").and_then(Value::as_str)
+                        && !signature.is_empty()
+                    {
+                        events.push(anthropic_sse(
                                 "content_block_delta",
                                 &json!({"type":"content_block_delta","index":index,"delta":{"type":"signature_delta","signature":signature}}),
                             ));
-                        }
                     }
                     events.push(anthropic_sse(
                         "content_block_stop",
@@ -1196,11 +1196,11 @@ impl BufferedCitationTextState {
         } else {
             self.close_open_part();
         }
-        if let Some(annotations) = value.get("annotations").and_then(Value::as_array) {
-            if let Some(index) = self.last_unkeyed_part {
-                for annotation in annotations {
-                    Self::append_annotation(&mut self.parts[index], annotation);
-                }
+        if let Some(annotations) = value.get("annotations").and_then(Value::as_array)
+            && let Some(index) = self.last_unkeyed_part
+        {
+            for annotation in annotations {
+                Self::append_annotation(&mut self.parts[index], annotation);
             }
         }
         true
@@ -1533,10 +1533,9 @@ impl BufferedCitationTextState {
             .get("text")
             .and_then(Value::as_str)
             .filter(|text| !text.is_empty())
+            && accept_annotations
         {
-            if accept_annotations {
-                accept_annotations = self.record_text(data, text);
-            }
+            accept_annotations = self.record_text(data, text);
         }
         if !accept_annotations {
             return;
@@ -2939,20 +2938,20 @@ impl ResponsesToAnthropicState {
             if self.preserve_web_search_citations && item_type != "message" {
                 let pending_text = self.buffered_citation_text.render_pending_parts();
                 let mut reusable_text_index = None;
-                if !pending_text.is_empty() {
-                    if let Some(index) = self.current_text_index.take() {
-                        let was_open = self.open_indices.remove(&index);
-                        if was_open {
-                            out.push(anthropic_sse(
-                                "content_block_stop",
-                                &json!({"type":"content_block_stop","index":index}),
-                            ));
-                        } else {
-                            reusable_text_index = Some(index);
-                        }
-                        if self.fallback_open_index == Some(index) {
-                            self.fallback_open_index = None;
-                        }
+                if !pending_text.is_empty()
+                    && let Some(index) = self.current_text_index.take()
+                {
+                    let was_open = self.open_indices.remove(&index);
+                    if was_open {
+                        out.push(anthropic_sse(
+                            "content_block_stop",
+                            &json!({"type":"content_block_stop","index":index}),
+                        ));
+                    } else {
+                        reusable_text_index = Some(index);
+                    }
+                    if self.fallback_open_index == Some(index) {
+                        self.fallback_open_index = None;
                     }
                 }
                 for text in pending_text {
@@ -3513,40 +3512,39 @@ impl ResponsesToAnthropicState {
                 .reasoning_text_by_index
                 .get(&index)
                 .is_some_and(|value| !value.is_empty());
-            if !already_emitted {
-                if let Some(text) = data
+            if !already_emitted
+                && let Some(text) = data
                     .get("text")
                     .and_then(Value::as_str)
                     .filter(|value| !value.is_empty())
-                {
-                    if !self.open_indices.contains(&index) {
-                        let start_event = json!({
-                            "type": "content_block_start",
-                            "index": index,
-                            "content_block": {"type": "thinking", "thinking": ""}
-                        });
-                        let start_sse = format!(
-                            "event: content_block_start\ndata: {}\n\n",
-                            serde_json::to_string(&start_event).unwrap_or_default()
-                        );
-                        out.push(Bytes::from(start_sse));
-                        self.open_indices.insert(index);
-                    }
-                    self.reasoning_text_by_index
-                        .entry(index)
-                        .or_default()
-                        .push_str(text);
-                    let event = json!({
-                        "type": "content_block_delta",
+            {
+                if !self.open_indices.contains(&index) {
+                    let start_event = json!({
+                        "type": "content_block_start",
                         "index": index,
-                        "delta": {"type": "thinking_delta", "thinking": text}
+                        "content_block": {"type": "thinking", "thinking": ""}
                     });
-                    let sse = format!(
-                        "event: content_block_delta\ndata: {}\n\n",
-                        serde_json::to_string(&event).unwrap_or_default()
+                    let start_sse = format!(
+                        "event: content_block_start\ndata: {}\n\n",
+                        serde_json::to_string(&start_event).unwrap_or_default()
                     );
-                    out.push(Bytes::from(sse));
+                    out.push(Bytes::from(start_sse));
+                    self.open_indices.insert(index);
                 }
+                self.reasoning_text_by_index
+                    .entry(index)
+                    .or_default()
+                    .push_str(text);
+                let event = json!({
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": {"type": "thinking_delta", "thinking": text}
+                });
+                let sse = format!(
+                    "event: content_block_delta\ndata: {}\n\n",
+                    serde_json::to_string(&event).unwrap_or_default()
+                );
+                out.push(Bytes::from(sse));
             }
         }
     }
@@ -4175,20 +4173,20 @@ impl ResponsesToAnthropicState {
         if self.preserve_web_search_citations {
             let pending_text = self.buffered_citation_text.render_pending_parts();
             let mut reusable_text_index = None;
-            if !pending_text.is_empty() {
-                if let Some(text_index) = self.current_text_index.take() {
-                    let was_open = self.open_indices.remove(&text_index);
-                    if was_open {
-                        out.push(anthropic_sse(
-                            "content_block_stop",
-                            &json!({"type":"content_block_stop","index":text_index}),
-                        ));
-                    } else {
-                        reusable_text_index = Some(text_index);
-                    }
-                    if self.fallback_open_index == Some(text_index) {
-                        self.fallback_open_index = None;
-                    }
+            if !pending_text.is_empty()
+                && let Some(text_index) = self.current_text_index.take()
+            {
+                let was_open = self.open_indices.remove(&text_index);
+                if was_open {
+                    out.push(anthropic_sse(
+                        "content_block_stop",
+                        &json!({"type":"content_block_stop","index":text_index}),
+                    ));
+                } else {
+                    reusable_text_index = Some(text_index);
+                }
+                if self.fallback_open_index == Some(text_index) {
+                    self.fallback_open_index = None;
                 }
             }
             for text in pending_text {
@@ -4415,51 +4413,49 @@ impl ResponsesToAnthropicState {
             .get("encrypted_content")
             .and_then(Value::as_str)
             .is_some_and(|value| !value.is_empty());
-        if encrypted {
-            if let Some(envelope) = encode_openai_reasoning_item(&final_item) {
-                if self.open_indices.contains(&index) {
-                    let signature_event = json!({
-                        "type": "content_block_delta",
-                        "index": index,
-                        "delta": {
-                            "type": "signature_delta",
-                            "signature": envelope
-                        }
-                    });
-                    let signature_sse = format!(
-                        "event: content_block_delta\ndata: {}\n\n",
-                        serde_json::to_string(&signature_event).unwrap_or_default()
-                    );
-                    out.push(Bytes::from(signature_sse));
-                } else {
-                    // Encrypted-only item: an empty thinking block
-                    // carries the envelope (Claude Code's VS Code
-                    // extension cannot render redacted_thinking).
-                    let start_event = json!({
-                        "type": "content_block_start",
-                        "index": index,
-                        "content_block": {"type": "thinking", "thinking": ""}
-                    });
-                    let start_sse = format!(
-                        "event: content_block_start\ndata: {}\n\n",
-                        serde_json::to_string(&start_event).unwrap_or_default()
-                    );
-                    out.push(Bytes::from(start_sse));
-                    self.open_indices.insert(index);
-                    let signature_event = json!({
-                        "type": "content_block_delta",
-                        "index": index,
-                        "delta": {
-                            "type": "signature_delta",
-                            "signature": envelope
-                        }
-                    });
-                    let signature_sse = format!(
-                        "event: content_block_delta\ndata: {}\n\n",
-                        serde_json::to_string(&signature_event).unwrap_or_default()
-                    );
-                    out.push(Bytes::from(signature_sse));
-                }
+        if encrypted && let Some(envelope) = encode_openai_reasoning_item(&final_item) {
+            if self.open_indices.contains(&index) {
+                let signature_event = json!({
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": {
+                        "type": "signature_delta",
+                        "signature": envelope
+                    }
+                });
+                let signature_sse = format!(
+                    "event: content_block_delta\ndata: {}\n\n",
+                    serde_json::to_string(&signature_event).unwrap_or_default()
+                );
+                out.push(Bytes::from(signature_sse));
+            } else {
+                // Encrypted-only item: an empty thinking block
+                // carries the envelope (Claude Code's VS Code
+                // extension cannot render redacted_thinking).
+                let start_event = json!({
+                    "type": "content_block_start",
+                    "index": index,
+                    "content_block": {"type": "thinking", "thinking": ""}
+                });
+                let start_sse = format!(
+                    "event: content_block_start\ndata: {}\n\n",
+                    serde_json::to_string(&start_event).unwrap_or_default()
+                );
+                out.push(Bytes::from(start_sse));
+                self.open_indices.insert(index);
+                let signature_event = json!({
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": {
+                        "type": "signature_delta",
+                        "signature": envelope
+                    }
+                });
+                let signature_sse = format!(
+                    "event: content_block_delta\ndata: {}\n\n",
+                    serde_json::to_string(&signature_event).unwrap_or_default()
+                );
+                out.push(Bytes::from(signature_sse));
             }
         }
         if self.open_indices.remove(&index) {
@@ -4552,17 +4548,17 @@ impl ResponsesToAnthropicState {
             if self.preserve_web_search_citations {
                 let pending_text = self.buffered_citation_text.render_pending_parts();
                 let mut reusable_text_index = None;
-                if !pending_text.is_empty() {
-                    if let Some(index) = self.current_text_index.take() {
-                        let was_open = self.open_indices.remove(&index);
-                        if was_open {
-                            out.push(anthropic_sse(
-                                "content_block_stop",
-                                &json!({"type":"content_block_stop","index":index}),
-                            ));
-                        } else {
-                            reusable_text_index = Some(index);
-                        }
+                if !pending_text.is_empty()
+                    && let Some(index) = self.current_text_index.take()
+                {
+                    let was_open = self.open_indices.remove(&index);
+                    if was_open {
+                        out.push(anthropic_sse(
+                            "content_block_stop",
+                            &json!({"type":"content_block_stop","index":index}),
+                        ));
+                    } else {
+                        reusable_text_index = Some(index);
                     }
                 }
                 for text in pending_text {

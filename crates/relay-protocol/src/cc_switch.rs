@@ -142,6 +142,17 @@ pub fn parse_usage(body: &Value) -> Option<UsageCounts> {
     })
 }
 
+// CC Switch streaming.rs stop-reason mapping, with strict unknown/error handling.
+pub fn map_stop_reason(finish_reason: Option<&str>) -> Option<&'static str> {
+    finish_reason.and_then(|r| match r {
+        "tool_calls" | "function_call" => Some("tool_use"),
+        "stop" => Some("end_turn"),
+        "length" => Some("max_tokens"),
+        "content_filter" => Some("refusal"),
+        _ => None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,15 +195,4 @@ mod tests {
         assert_eq!((u.input, u.output, u.cache_read), (100, 35, 30));
         assert!(parse_usage(&json!({"usage":{"prompt_tokens":100}})).is_none());
     }
-}
-
-// CC Switch streaming.rs stop-reason mapping, with strict unknown/error handling.
-pub fn map_stop_reason(finish_reason: Option<&str>) -> Option<&'static str> {
-    finish_reason.and_then(|r| match r {
-        "tool_calls" | "function_call" => Some("tool_use"),
-        "stop" => Some("end_turn"),
-        "length" => Some("max_tokens"),
-        "content_filter" => Some("refusal"),
-        _ => None,
-    })
 }

@@ -14,6 +14,8 @@ pub struct ErrorBody {
 pub enum RelayError {
     #[error("invalid_input: {0}")]
     InvalidInput(String),
+    #[error("the input exceeds the model's context window")]
+    ContextLengthExceeded,
     #[error("unauthorized: {0}")]
     Unauthorized(String),
     #[error("forbidden: {0}")]
@@ -42,6 +44,7 @@ impl RelayError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::InvalidInput(_) => "invalid_input",
+            Self::ContextLengthExceeded => "context_length_exceeded",
             Self::Unauthorized(_) => "unauthorized",
             Self::Forbidden(_) => "forbidden",
             Self::IpBlocked(_) => "ip_blocked",
@@ -58,7 +61,7 @@ impl RelayError {
 
     pub fn http_status(&self) -> u16 {
         match self {
-            Self::InvalidInput(_) => 400,
+            Self::InvalidInput(_) | Self::ContextLengthExceeded => 400,
             Self::Unauthorized(_) => 401,
             Self::InsufficientPaid(_) => 402,
             Self::Forbidden(_) | Self::IpBlocked(_) | Self::DrainGuard(_) => 403,

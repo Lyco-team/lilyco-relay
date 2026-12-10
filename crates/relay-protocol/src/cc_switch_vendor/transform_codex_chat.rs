@@ -318,13 +318,12 @@ impl CodexToolContext {
     ) -> String {
         let normalized_ns = normalize_tool_namespace(namespace);
         let trimmed_name = name.trim();
-        if !trimmed_name.is_empty() {
-            if let Some(chat_name) = self
+        if !trimmed_name.is_empty()
+            && let Some(chat_name) = self
                 .identity_to_chat_name
                 .get(&(normalized_ns.clone(), trimmed_name.to_string()))
-            {
-                return chat_name.clone();
-            }
+        {
+            return chat_name.clone();
         }
 
         if let Some(ns) = normalized_ns.as_deref() {
@@ -551,11 +550,9 @@ pub fn responses_to_chat_completions_with_reasoning(
     let has_tools = result
         .get("tools")
         .is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()));
-    if !has_tools {
-        if let Some(obj) = result.as_object_mut() {
-            obj.remove("tool_choice");
-            obj.remove("parallel_tool_calls");
-        }
+    if !has_tools && let Some(obj) = result.as_object_mut() {
+        obj.remove("tool_choice");
+        obj.remove("parallel_tool_calls");
     }
     // OpenAI 兼容上游在流式下默认不在 SSE 里返回 usage，必须显式声明
     // include_usage 才会在末尾吐 usage chunk。Codex CLI 用 Responses 协议、
@@ -594,10 +591,10 @@ fn apply_reasoning_options(
     config: Option<&CodexChatReasoningConfig>,
 ) {
     let Some(config) = config else {
-        if super::transform::supports_reasoning_effort(model) {
-            if let Some(effort) = body.pointer("/reasoning/effort") {
-                result["reasoning_effort"] = effort.clone();
-            }
+        if super::transform::supports_reasoning_effort(model)
+            && let Some(effort) = body.pointer("/reasoning/effort")
+        {
+            result["reasoning_effort"] = effort.clone();
         }
         return;
     };
@@ -1383,10 +1380,10 @@ fn append_responses_item_as_chat_message(
 /// 登记一个即将进入 Chat 历史的 tool_call id。统一的取值顺序与
 /// `responses_*_to_chat_tool_call` 保持一致（call_id 优先，回退 id）。
 fn register_known_tool_call_id(known_tool_call_ids: &mut HashSet<String>, tool_call: &Value) {
-    if let Some(id) = tool_call.get("id").and_then(Value::as_str) {
-        if !id.is_empty() {
-            known_tool_call_ids.insert(id.to_string());
-        }
+    if let Some(id) = tool_call.get("id").and_then(Value::as_str)
+        && !id.is_empty()
+    {
+        known_tool_call_ids.insert(id.to_string());
     }
 }
 
@@ -1804,10 +1801,10 @@ fn strip_assistant_reasoning_content(messages: &mut [Value]) -> usize {
         if !is_assistant {
             continue;
         }
-        if let Some(obj) = message.as_object_mut() {
-            if obj.remove("reasoning_content").is_some() {
-                stripped += 1;
-            }
+        if let Some(obj) = message.as_object_mut()
+            && obj.remove("reasoning_content").is_some()
+        {
+            stripped += 1;
         }
     }
     stripped
@@ -1876,23 +1873,23 @@ fn responses_content_to_chat_content(_role: &str, content: &Value) -> Value {
         let part_type = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
         match part_type {
             "input_text" | "output_text" | "text" => {
-                if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
-                    if !text.is_empty() {
-                        chat_parts.push(json!({
-                            "type": "text",
-                            "text": text
-                        }));
-                    }
+                if let Some(text) = part.get("text").and_then(|v| v.as_str())
+                    && !text.is_empty()
+                {
+                    chat_parts.push(json!({
+                        "type": "text",
+                        "text": text
+                    }));
                 }
             }
             "refusal" => {
-                if let Some(text) = part.get("refusal").and_then(|v| v.as_str()) {
-                    if !text.is_empty() {
-                        chat_parts.push(json!({
-                            "type": "text",
-                            "text": text
-                        }));
-                    }
+                if let Some(text) = part.get("refusal").and_then(|v| v.as_str())
+                    && !text.is_empty()
+                {
+                    chat_parts.push(json!({
+                        "type": "text",
+                        "text": text
+                    }));
                 }
             }
             "input_image" => {
@@ -1970,11 +1967,10 @@ fn collect_input_declared_tools(
             if matches!(
                 obj.get("type").and_then(|v| v.as_str()),
                 Some("tool_search_output" | "additional_tools")
-            ) {
-                if let Some(tools) = obj.get("tools").and_then(|v| v.as_array()) {
-                    for tool in tools {
-                        collect_response_tool(tool, seen_identities, out);
-                    }
+            ) && let Some(tools) = obj.get("tools").and_then(|v| v.as_array())
+            {
+                for tool in tools {
+                    collect_response_tool(tool, seen_identities, out);
                 }
             }
             for value in obj.values() {
@@ -2401,12 +2397,11 @@ fn chat_reasoning_text(message: &Value) -> Option<String> {
         }
     }
 
-    if let Some(content) = message.get("content").and_then(|v| v.as_str()) {
-        if let Some((reasoning, _answer)) = split_leading_think_block(content) {
-            if !reasoning.is_empty() {
-                return Some(reasoning);
-            }
-        }
+    if let Some(content) = message.get("content").and_then(|v| v.as_str())
+        && let Some((reasoning, _answer)) = split_leading_think_block(content)
+        && !reasoning.is_empty()
+    {
+        return Some(reasoning);
     }
 
     None
@@ -2431,24 +2426,24 @@ fn chat_message_to_response_output_item(message: &Value, response_id: &str) -> O
             let part_type = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
             match part_type {
                 "text" | "output_text" => {
-                    if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
-                        if !text.is_empty() {
-                            content.push(json!({
-                                "type": "output_text",
-                                "text": text,
-                                "annotations": []
-                            }));
-                        }
+                    if let Some(text) = part.get("text").and_then(|v| v.as_str())
+                        && !text.is_empty()
+                    {
+                        content.push(json!({
+                            "type": "output_text",
+                            "text": text,
+                            "annotations": []
+                        }));
                     }
                 }
                 "refusal" => {
-                    if let Some(text) = part.get("refusal").and_then(|v| v.as_str()) {
-                        if !text.is_empty() {
-                            content.push(json!({
-                                "type": "refusal",
-                                "refusal": text
-                            }));
-                        }
+                    if let Some(text) = part.get("refusal").and_then(|v| v.as_str())
+                        && !text.is_empty()
+                    {
+                        content.push(json!({
+                            "type": "refusal",
+                            "refusal": text
+                        }));
                     }
                 }
                 _ => {}
@@ -2456,13 +2451,13 @@ fn chat_message_to_response_output_item(message: &Value, response_id: &str) -> O
         }
     }
 
-    if let Some(refusal) = message.get("refusal").and_then(|v| v.as_str()) {
-        if !refusal.is_empty() {
-            content.push(json!({
-                "type": "refusal",
-                "refusal": refusal
-            }));
-        }
+    if let Some(refusal) = message.get("refusal").and_then(|v| v.as_str())
+        && !refusal.is_empty()
+    {
+        content.push(json!({
+            "type": "refusal",
+            "refusal": refusal
+        }));
     }
 
     if content.is_empty() {
