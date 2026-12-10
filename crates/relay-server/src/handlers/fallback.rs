@@ -40,11 +40,10 @@ pub(super) fn required_capabilities(req: &ChatReq) -> Option<Vec<ModelCapability
             ChatContent::Parts(parts)
                 if parts
                     .iter()
-                    .any(|part| !matches!(part, ContentPart::Text { .. })) =>
+                    .any(|part| !matches!(part, ContentPart::Text { .. }))
+                    && !required.contains(&ModelCapability::Vision) =>
             {
-                if !required.contains(&ModelCapability::Vision) {
-                    required.push(ModelCapability::Vision);
-                }
+                required.push(ModelCapability::Vision);
             }
             _ => {}
         }
@@ -53,6 +52,7 @@ pub(super) fn required_capabilities(req: &ChatReq) -> Option<Vec<ModelCapability
 }
 
 /// True when the request requires zero extra capabilities beyond plain text.
+#[cfg(test)]
 pub(super) fn supports_request(req: &ChatReq) -> bool {
     required_capabilities(req).is_some_and(|caps| caps.is_empty())
 }

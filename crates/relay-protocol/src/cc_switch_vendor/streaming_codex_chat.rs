@@ -114,10 +114,10 @@ impl ChatToResponsesState {
         if let Some(id) = chunk.get("id").and_then(|v| v.as_str()) {
             self.response_id = response_id_from_chat_id(Some(id));
         }
-        if let Some(model) = chunk.get("model").and_then(|v| v.as_str()) {
-            if !model.is_empty() {
-                self.model = model.to_string();
-            }
+        if let Some(model) = chunk.get("model").and_then(|v| v.as_str())
+            && !model.is_empty()
+        {
+            self.model = model.to_string();
         }
         if let Some(created) = chunk.get("created").and_then(|v| v.as_u64()) {
             self.created_at = created;
@@ -332,15 +332,15 @@ impl ChatToResponsesState {
 
         {
             let state = self.tools.entry(chat_index).or_default();
-            if let Some(ref id) = id_delta {
-                if !id.is_empty() {
-                    state.call_id.clone_from(id);
-                }
+            if let Some(ref id) = id_delta
+                && !id.is_empty()
+            {
+                state.call_id.clone_from(id);
             }
-            if let Some(ref name) = name_delta {
-                if !name.is_empty() {
-                    state.name.clone_from(name);
-                }
+            if let Some(ref name) = name_delta
+                && !name.is_empty()
+            {
+                state.name.clone_from(name);
             }
             if !args_delta.is_empty() {
                 state.arguments.push_str(&args_delta);
@@ -348,11 +348,10 @@ impl ChatToResponsesState {
             if let Some(extra) = tool_call_extra_content(tool_call) {
                 state.extra_content = Some(extra.clone());
             }
-            if state.reasoning_content.is_empty() {
-                if let Some(reasoning) = reasoning.map(str::trim).filter(|value| !value.is_empty())
-                {
-                    state.reasoning_content = reasoning.to_string();
-                }
+            if state.reasoning_content.is_empty()
+                && let Some(reasoning) = reasoning.map(str::trim).filter(|value| !value.is_empty())
+            {
+                state.reasoning_content = reasoning.to_string();
             }
 
             if state.added {
@@ -365,14 +364,15 @@ impl ChatToResponsesState {
         let is_custom_tool = self.tool_context.is_custom_tool_chat_name(&current_name);
         let mut events = Vec::new();
 
-        if !args_delta.is_empty() && !is_custom_tool {
-            if let Some(output_index) = output_index {
-                events.push(sse::function_call_arguments_delta(
-                    output_index,
-                    &item_id,
-                    &args_delta,
-                ));
-            }
+        if !args_delta.is_empty()
+            && !is_custom_tool
+            && let Some(output_index) = output_index
+        {
+            events.push(sse::function_call_arguments_delta(
+                output_index,
+                &item_id,
+                &args_delta,
+            ));
         }
 
         events.extend(self.flush_ready_tool_calls());

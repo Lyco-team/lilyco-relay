@@ -59,21 +59,18 @@ pub(super) fn preserve_invalid_tool_calls_as_text(messages: &mut Vec<Value>) -> 
                     append_context(&mut message, note);
                 }
             }
-        } else if message.get("role").and_then(Value::as_str) == Some("tool") {
-            if let Some((id, owner)) = message
+        } else if message.get("role").and_then(Value::as_str) == Some("tool")
+            && let Some((id, owner)) = message
                 .get("tool_call_id")
                 .and_then(Value::as_str)
                 .and_then(|id| invalid_owners.get(id).map(|owner| (id, *owner)))
-            {
-                let result = context_text(message.get("content"));
-                append_context(
-                    &mut output[owner],
-                    format!(
-                        "[Historical tool result for invalid call {id}; context only]\n{result}"
-                    ),
-                );
-                continue;
-            }
+        {
+            let result = context_text(message.get("content"));
+            append_context(
+                &mut output[owner],
+                format!("[Historical tool result for invalid call {id}; context only]\n{result}"),
+            );
+            continue;
         }
         output.push(message);
     }

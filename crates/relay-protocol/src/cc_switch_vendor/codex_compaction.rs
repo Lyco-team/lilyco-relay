@@ -437,10 +437,10 @@ impl NativeCompactionState {
         }
 
         let mut summary = summary_from_output_items(&self.done_items);
-        if summary.is_empty() {
-            if let Some(output) = response.get("output").and_then(Value::as_array) {
-                summary = summary_from_output_items(output);
-            }
+        if summary.is_empty()
+            && let Some(output) = response.get("output").and_then(Value::as_array)
+        {
+            summary = summary_from_output_items(output);
         }
         if summary.is_empty() {
             response["status"] = json!("failed");
