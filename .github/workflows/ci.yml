@@ -19,15 +19,22 @@ jobs:
           path: ysm-web
       - name: Install mold linker
         run: sudo apt-get update && sudo apt-get install -y mold clang
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the YSM worker for integration tests
+        run: |
+          python -m venv ysm-web/engine/.venv
+          ysm-web/engine/.venv/bin/python -m pip install -r ysm-web/engine/requirements.txt
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
       - name: Check formatting & clippy
         working-directory: lilyco-safe
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run full workspace unit & E2E tests
         working-directory: lilyco-safe
-        run: cargo test --workspace
+        run: bash scripts/test-workspace.sh
 
   cross-platform-zigbuild:
     needs: test-and-lint
