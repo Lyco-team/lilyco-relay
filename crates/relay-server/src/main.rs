@@ -915,7 +915,7 @@ mod tests {
                     if !body["tools"].as_array().is_none_or(Vec::is_empty) {
                         if body["stream"] == true {
                             let frames = [
-                                json!({"id":"cap-1","model":"healthy-capable-upstream","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{"path":"src/main.rs"}"}}]},"finish_reason":"tool_calls"}]}),
+                                json!({"id":"cap-1","model":"healthy-capable-upstream","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":r#"{"path":"src/main.rs"}"#}}]},"finish_reason":"tool_calls"}]}),
                                 json!({"choices":[],"usage":{"prompt_tokens":18,"completion_tokens":9}}),
                             ];
                             let wire = frames.iter().map(|v| format!("data: {v}\n\n")).collect::<String>() + "data: [DONE]\n\n";
@@ -931,7 +931,7 @@ mod tests {
                                     "tool_calls": [{
                                         "id": "call_1",
                                         "type": "function",
-                                        "function": {"name": "read_file", "arguments": "{"path":"src/main.rs"}"}
+                                        "function": {"name": "read_file", "arguments": r#"{"path":"src/main.rs"}"#}
                                     }]
                                 },
                                 "finish_reason": "tool_calls"
@@ -944,7 +944,7 @@ mod tests {
                         "id": "cap-schema",
                         "model": "healthy-capable-upstream",
                         "choices": [{
-                            "message": {"role": "assistant", "content": "{"ok":true,"reason":"done"}"},
+                            "message": {"role": "assistant", "content": r#"{"ok":true,"reason":"done"}"#},
                             "finish_reason": "stop"
                         }],
                         "usage": {"prompt_tokens": 14, "completion_tokens": 7}
