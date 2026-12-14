@@ -149,12 +149,23 @@ export function App() {
   }, [theme]);
 
   const refreshAll = useCallback(async () => {
+    // Data-plane calls (health + models) must not be blocked by control-plane
+    // failures: private/A7a gateways have no portal (/api/v1/me → 404).
     try {
-      const [h, m, meRes] = await Promise.all([fetchHealth(), fetchModels(), fetchMe(jwt)]);
+      const [h, m] = await Promise.all([fetchHealth(), fetchModels()]);
       setHealth(h);
       setModels(m);
+      setSelectedModel((current) => {
+        if (m.length === 0) return current;
+        return m.some((x) => x.id === current) ? current : m[0].id;
+      });
+    } catch {
+      // ignore transient data-plane errors
+    }
+    try {
+      const meRes = await fetchMe(jwt);
       setMe(meRes);
-      if (jwt && meRes.authenticated) {
+      if (meRes.authenticated) {
         try {
           setStats(await fetchDashboardStats(jwt));
         } catch {
@@ -164,7 +175,8 @@ export function App() {
         setStats(null);
       }
     } catch {
-      // ignore transient errors
+      setMe(null);
+      setStats(null);
     }
   }, [jwt]);
 
