@@ -98,13 +98,29 @@ impl RelayLedger {
         username: &str,
         req: &KeyIssueReq,
     ) -> Result<(String, ApiKeyRecord), RelayError> {
+        self.issue_key_with_secret(username, req, None).await
+    }
+
+    /// Issue a key with an optional operator-supplied secret (private deployments).
+    /// Only the hash is persisted; the plaintext is returned to the caller.
+    pub async fn issue_key_with_secret(
+        &self,
+        username: &str,
+        req: &KeyIssueReq,
+        secret_override: Option<&str>,
+    ) -> Result<(String, ApiKeyRecord), RelayError> {
         req.validate()?;
         let u = username.trim().to_ascii_lowercase();
         let ts = now_unix();
-        let mut random = [0u8; 32];
-        SystemRandom::new().fill(&mut random)
-            .map_err(|_| RelayError::Storage("unable to generate API key".into()))?;
-        let secret = format!("sk-l42-{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random));
+        let secret = match secret_override {
+            Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+            _ => {
+                let mut random = [0u8; 32];
+                SystemRandom::new().fill(&mut random)
+                    .map_err(|_| RelayError::Storage("unable to generate API key".into()))?;
+                format!("sk-l42-{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random))
+            }
+        };
         let key_hash = sha256_b64(&secret);
         let key_id = format!("key_{}", &key_hash[..12]);
         let allowed = req.scope.allowed_models.join(",");

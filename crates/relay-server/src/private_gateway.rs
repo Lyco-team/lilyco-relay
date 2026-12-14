@@ -15,10 +15,20 @@ fn config_error(message: impl Into<String>) -> RelayError {
     RelayError::Config(message.into())
 }
 
+/// Optional operator-supplied fixed key for the private instance.
+/// The ledger still stores only a hash; the plaintext goes to `api-key` (0600).
+fn fixed_key_override() -> Option<String> {
+    std::env::var("RELAY_PRIVATE_FIXED_KEY")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
 pub struct PrivateGateway {
     root: PathBuf,
     config: GatewayConfig,
     models: Vec<String>,
+    catalog: relay_core::ModelsCatalog,
 }
 
 impl PrivateGateway {
@@ -41,7 +51,12 @@ impl PrivateGateway {
             .bind
             .parse::<SocketAddr>()
             .map_err(|_| config_error("invalid private gateway bind address"))?;
-        if !bind.ip().is_loopback()
+        // LAN opt-in: an operator may explicitly allow a private instance to
+        // bind a non-loopback interface (e.g. a phone on the same Wi-Fi).
+        // Default behavior remains loopback-only and is unchanged.
+        let allow_lan = std::env::var_os("RELAY_PRIVATE_ALLOW_LAN")
+            .is_some_and(|v| v == "1" || v == "true" || v == "yes");
+        if (!allow_lan && !bind.ip().is_loopback())
             || !config.security.trusted_proxies.is_empty()
             || !config.security.require_paid_wallet
             || config.risk.max_rpm_per_ip == 0
@@ -57,6 +72,7 @@ impl PrivateGateway {
             root,
             config,
             models,
+            catalog,
         })
     }
 
@@ -83,16 +99,52 @@ impl PrivateGateway {
         }
         let ledger = relay_engine::RelayLedger::open(&self.config.storage.db_path).await?;
         ledger.sync_portal_wallet(ACCOUNT, 0).await?;
+
+        // Optional: seed TOML channels into the local ledger so startup sync can
+        // discover the upstream catalog ( LAN relay use case ). Default off.
+        let allow_all = std::env::var("RELAY_PRIVATE_ALLOW_ALL_MODELS")
+            .is_ok_and(|v| v == "1" || v == "true" || v == "yes");
+        if allow_all {
+            for ch in &self.catalog.channels {
+                if let Ok(key) = std::env::var(&ch.api_key_env)
+                    && !key.trim().is_empty()
+                {
+                    let req = relay_core::ChannelUpsertReq {
+                        id: ch.id.clone(),
+                        provider: ch.provider.clone(),
+                        endpoint: relay_core::ChannelEndpoint {
+                            name: ch.id.clone(),
+                            base_url: ch.base_url.clone(),
+                            api_key: key.trim().to_string(),
+                            policy: relay_core::ChannelPolicy::default(),
+                        },
+                        routing: relay_core::ChannelRouting {
+                            models: Vec::new(),
+                            priority: ch.weight as i32,
+                            weight: ch.weight,
+                            enabled: ch.enabled,
+                        },
+                    };
+                    ledger.upsert_channel(&req).await?;
+                }
+            }
+        }
         let req = KeyIssueReq {
             name: "private-api".into(),
             quota_limit: 0,
             rpm_limit: self.config.risk.max_rpm_per_ip,
             scope: KeyScope {
-                allowed_models: self.models.clone(),
+                allowed_models: if allow_all {
+                    Vec::new()
+                } else {
+                    self.models.clone()
+                },
                 ..Default::default()
             },
         };
-        let (secret, record) = ledger.issue_key(ACCOUNT, &req).await?;
+        let (secret, record) = ledger
+            .issue_key_with_secret(ACCOUNT, &req, fixed_key_override().as_deref())
+            .await?;
         if self.models.len() > 1 {
             let models: Vec<String> = self.models.iter().take(4).cloned().collect();
             ledger

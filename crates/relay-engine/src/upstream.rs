@@ -331,8 +331,12 @@ impl UpstreamRouter {
             return Ok(0);
         };
         let is_free_pool = ch.id.to_lowercase().contains("free");
+        let sync_limit = std::env::var("RELAY_MODEL_SYNC_LIMIT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(120);
         let mut added = 0usize;
-        for item in items.iter().take(120) {
+        for item in items.iter().take(sync_limit) {
             let raw_id = item
                 .get("id")
                 .or_else(|| item.get("name"))
