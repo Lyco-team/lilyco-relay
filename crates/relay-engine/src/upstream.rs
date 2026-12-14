@@ -143,6 +143,17 @@ fn responses_context_overflow_body(bytes: &[u8]) -> bool {
         || message.contains("input is too long")
 }
 
+/// Map a bare model id to its zero-rated `free:` alias for private gateways.
+/// Returns None when the id is empty or already prefixed, so no double-prefixing occurs.
+fn bare_alias_for(id: &str) -> Option<String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed.starts_with("free:") {
+        None
+    } else {
+        Some(format!("free:{trimmed}"))
+    }
+}
+
 impl UpstreamRouter {
     pub fn new(catalog: ModelsCatalog) -> Result<Self, RelayError> {
         let mut builder = Client::builder()
@@ -290,7 +301,22 @@ impl UpstreamRouter {
     }
 
     /// Look up a model across both static catalog and dynamically synced models with live pricing overrides.
+    /// When RELAY_MODEL_ALIAS_BARE_ID=1, a bare id additionally resolves to its `free:` alias
+    /// (private/A7a gateways expose all upstream models under a zero-rated `free:` prefix).
     pub fn find_model(&self, id: &str) -> Option<ModelConfig> {
+        if let Some(m) = self.lookup_model_exact(id) {
+            return Some(m);
+        }
+        if Self::alias_bare_id_enabled()
+            && let Some(alias) = bare_alias_for(id)
+            && let Some(m) = self.lookup_model_exact(&alias)
+        {
+            return Some(m);
+        }
+        None
+    }
+
+    fn lookup_model_exact(&self, id: &str) -> Option<ModelConfig> {
         if let Some(m) = self.catalog.find_model(id) {
             return Some(self.apply_pricing(m.clone()));
         }
@@ -298,6 +324,16 @@ impl UpstreamRouter {
             .dynamic_models
             .get(id)
             .map(|v| self.apply_pricing(v.value().clone()))
+    }
+
+    fn alias_bare_id_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            matches!(
+                std::env::var("RELAY_MODEL_ALIAS_BARE_ID").as_deref(),
+                Ok("1") | Ok("true") | Ok("yes")
+            )
+        })
     }
 
     /// Dynamically pull `/models` from a live upstream channel and merge new models into memory.
@@ -1430,6 +1466,17 @@ mod cooldown_tests {
         let sibling_err = router.model_cooling_error("gemini-aistudio-free", "gemini-3.1-flash-lite");
         assert_eq!(sibling_err.http_status(), 502);
         assert!(matches!(sibling_err, RelayError::UpstreamFailed(_)));
+    }
+
+    #[test]
+    fn bare_alias_only_applies_to_unprefixed_ids() {
+        assert_eq!(
+            bare_alias_for("workbuddy-cn/auto").as_deref(),
+            Some("free:workbuddy-cn/auto")
+        );
+        assert_eq!(bare_alias_for("free:workbuddy-cn/auto").as_deref(), None);
+        assert_eq!(bare_alias_for("").as_deref(), None);
+        assert_eq!(bare_alias_for("   ").as_deref(), None);
     }
 
     #[test]
