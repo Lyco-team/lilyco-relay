@@ -154,8 +154,26 @@ fn admin_routes(web_dir: String) -> Router<AppState> {
 }
 
 /// Data-plane router for standalone `relay-proxy` binary (zero-downtime inference plane).
+/// When `RELAY_WEB_DIR` points at an existing directory, the bundled frontend is served as a
+/// fallback so a private gateway exposes the UI and the API on the same origin (one URL).
 pub fn build_proxy_app(state: AppState) -> Router {
-    attach_common_layers(proxy_routes(), state)
+    let mut router = proxy_routes();
+    if let Some(web_dir) = frontend_web_dir() {
+        router = router.fallback_service(ServeDir::new(web_dir));
+    }
+    attach_common_layers(router, state)
+}
+
+/// Resolve an optional static-frontend directory from `RELAY_WEB_DIR`.
+/// Returns `None` when unset, blank, or non-existent so the router stays API-only.
+fn frontend_web_dir() -> Option<String> {
+    resolve_web_dir(std::env::var("RELAY_WEB_DIR").ok())
+}
+
+/// Pure helper: trim a raw env value and keep it only when it names an existing directory.
+fn resolve_web_dir(raw: Option<String>) -> Option<String> {
+    let dir = raw?.trim().to_string();
+    (!dir.is_empty() && Path::new(&dir).is_dir()).then_some(dir)
 }
 
 /// Control-plane + hot-swappable frontend router for standalone `relay-admin` binary.
@@ -201,4 +219,20 @@ pub async fn init_state(cfg_path: &Path) -> Result<AppState, RelayError> {
         }
     });
     Ok(state)
+}
+
+#[cfg(test)]
+mod frontend_dir_tests {
+    use super::resolve_web_dir;
+
+    #[test]
+    fn keeps_only_existing_nonblank_directories() {
+        let here = std::env::current_dir().expect("cwd exists in tests").to_string_lossy().into_owned();
+        assert_eq!(resolve_web_dir(None), None);
+        assert_eq!(resolve_web_dir(Some(String::new())), None);
+        assert_eq!(resolve_web_dir(Some("   ".into())), None);
+        assert_eq!(resolve_web_dir(Some("/definitely/not/a/real/dir/xyz".into())), None);
+        // Existing directory is kept and trimmed.
+        assert_eq!(resolve_web_dir(Some(format!("  {here}  "))), Some(here));
+    }
 }
