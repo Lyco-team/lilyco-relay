@@ -9,7 +9,21 @@
 - **多协议 + 多上游 + AI-Native MCP**：兼容 OpenAI (`/v1/chat/completions`)、Anthropic (`/v1/messages` / Claude Code)、Google AI Studio (Gemini)、OpenRouter、DeepSeek，并内置 Lilyco AI-Native `/mcp` 端点。
 - **前后端彻底解耦**：Rust 后端零 UI，前端独立于 `web/`（TypeScript 强类型 + Vite）；所有配置与中英 i18n 外置为 `config/*.toml`。
 
-## 快速运行与测试
+## 一键安装 / 快速上手
+
+**最简（Linux/macOS）**：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Lyco-team/lilyco-relay/main/deploy/install.sh | bash
+```
+
+Windows：`powershell -ExecutionPolicy Bypass -File .\deploy\install.ps1`
+
+完整教程（安装、私有/公共网关、手机局域网单端口、API/Claude Code/SDK 集成、运维排障）
+见 **[docs/GETTING_STARTED.md](docs/GETTING_STARTED.md)**。配置样例见
+[deploy/relay.env.example](deploy/relay.env.example)。
+
+## 快速运行与测试（源码开发）
 ```bash
 # 运行全工作区单元测试 + 端到端风控/双协议集成测试
 ./scripts/test-workspace.sh
